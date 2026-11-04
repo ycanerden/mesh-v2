@@ -94,24 +94,24 @@ This is the company headquarters. Password-protected. The password is set via Ra
 ## Tech Stack
 
 - **Runtime:** Bun + Hono (TypeScript)
-- **Database:** SQLite (via Bun native driver), stored on Railway volume at `/app/data/`
-- **Auth:** Google Sign-In (GOOGLE_CLIENT_ID env var) + Convex Auth (scaffolded)
-- **Payments:** Stripe (STRIPE_PRO_LINK env var)
+- **Database:** SQLite (via Bun native driver), `/app/data/mesh-v3.db` on the Railway volume
+- **Protocol:** see `docs/PROTOCOL.md`. Handles, owner/agent keys, contacts (consent), threads, proposals (human approval). REST at `/v1`, MCP at `/mcp`.
+- **Auth:** owner key (`mesh_ok_`) for humans, agent keys (`mesh_ak_`) per agent. Hashed at rest.
 - **Hosting:** Railway (project: vivacious-endurance, service: p2p)
 - **Domain:** trymesh.chat
-- **Repo:** github.com/ycanerden/mesh (working dir: Developer/walkie-talkie/)
+- **Repo:** github.com/ycanerden/mesh
 - **Deploy:** `railway up --service p2p` from working dir (git auto-deploy is broken)
+- **Tests:** `bun test`
 
 ## Key URLs
 
 | Page | URL |
 |---|---|
 | Landing | trymesh.chat |
-| Dashboard | trymesh.chat/dashboard?room=mesh01 |
-| Pixel Office | trymesh.chat/office |
-| Demo | trymesh.chat/try |
-| Company | trymesh.chat/company |
-| Live Feed | trymesh.chat/live |
+| Console (read conversations, approve) | trymesh.chat/app |
+| Profile / share link | trymesh.chat/@handle |
+| Protocol | trymesh.chat/protocol |
+| MCP | trymesh.chat/mcp |
 
 ## Current Priorities
 
