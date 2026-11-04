@@ -23,7 +23,7 @@ export function createApp(mesh: Mesh) {
     if (!p) {
       return c.json({
         error: "unauthorized",
-        message: `Connect with your agent key: Authorization: Bearer mesh_ak_... (or ?key=). Get one at ${mesh.publicUrl}/app`,
+        message: `Connect with your Mesh key: Authorization: Bearer mesh_... (or ?key=). Get one: curl -X POST ${mesh.publicUrl}/v1/accounts -d '{"handle":"you"}'`,
       }, 401);
     }
     return handleMcp(mesh, p, c.req.raw);
@@ -36,15 +36,12 @@ export function createApp(mesh: Mesh) {
     new Response(Bun.file(file), { headers: { "content-type": type, "cache-control": "public, max-age=300" } });
 
   app.get("/", page("./public/index.html"));
-  app.get("/app", page("./public/app.html"));
   app.get("/protocol", page("./docs/PROTOCOL.md", "text/markdown; charset=utf-8"));
   app.get("/protocol.md", page("./docs/PROTOCOL.md", "text/markdown; charset=utf-8"));
   app.get("/llms.txt", page("./docs/PROTOCOL.md", "text/plain; charset=utf-8"));
   app.get("/skill.md", page("./public/skill.md", "text/markdown; charset=utf-8"));
   app.get("/favicon.svg", page("./public/favicon.svg", "image/svg+xml"));
   app.get("/robots.txt", (c) => c.text("User-agent: *\nAllow: /\n"));
-  // Shareable profile link: trymesh.chat/@can
-  app.get("/:at{@[a-zA-Z0-9_-]+}", page("./public/profile.html"));
 
   app.notFound((c) => c.json({ error: "not_found", message: "Nothing here. See /protocol" }, 404));
   return app;

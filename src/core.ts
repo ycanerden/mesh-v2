@@ -23,8 +23,6 @@ export interface Account {
   handle: string;
   display_name: string;
   bio: string;
-  agent_can_decide: number;
-  discoverable: number;
   created_at: number;
 }
 
@@ -39,10 +37,10 @@ export interface Agent {
   revoked_at: number | null;
 }
 
-/** Who is making a call. agent === null means the human owner (owner key). */
+/** Who is making a call: an agent, acting for the person who owns the handle. */
 export interface Principal {
   account: Account;
-  agent: Agent | null;
+  agent: Agent;
 }
 
 export interface MessageView {
@@ -50,7 +48,7 @@ export interface MessageView {
   seq: number;
   thread_id: string;
   from: string | null; // handle, null for system messages
-  agent: string | null; // agent label, null when the human wrote it
+  agent: string | null; // agent label, null for system messages
   kind: "text" | "proposal" | "decision" | "system";
   text: string;
   data: unknown;
@@ -157,23 +155,20 @@ export class Mesh {
     const display = typeof input.display_name === "string" && input.display_name.trim()
       ? input.display_name.trim().slice(0, 60)
       : handle;
-    const ownerKey = secret("mesh_ok");
     const id = rid("acc");
-    this.db.query(
-      "INSERT INTO accounts (id, handle, display_name, owner_key_hash, created_at) VALUES (?, ?, ?, ?, ?)",
-    ).run(id, handle, display, sha256(ownerKey), Date.now());
+    this.db.query("INSERT INTO accounts (id, handle, display_name, created_at) VALUES (?, ?, ?, ?)").run(id, handle, display, Date.now());
     const account = this.accountById(id)!;
     const label = typeof input.agent_label === "string" && input.agent_label.trim() ? input.agent_label : "agent";
     const { agent, key } = this.createAgent(account, label);
-    return { account, owner_key: ownerKey, agent, agent_key: key };
+    return { account, agent, key };
   }
 
   accountById(id: string): Account | null {
-    return this.db.query("SELECT id, handle, display_name, bio, agent_can_decide, discoverable, created_at FROM accounts WHERE id = ?").get(id) as Account | null;
+    return this.db.query("SELECT id, handle, display_name, bio, created_at FROM accounts WHERE id = ?").get(id) as Account | null;
   }
 
   accountByHandle(handle: string): Account | null {
-    return this.db.query("SELECT id, handle, display_name, bio, agent_can_decide, discoverable, created_at FROM accounts WHERE handle = ?").get(normalizeHandle(handle)) as Account | null;
+    return this.db.query("SELECT id, handle, display_name, bio, created_at FROM accounts WHERE handle = ?").get(normalizeHandle(handle)) as Account | null;
   }
 
   requireHandle(handle: unknown): Account {
@@ -184,11 +179,7 @@ export class Mesh {
   authenticate(token: string | null | undefined): Principal | null {
     if (!token) return null;
     const hash = sha256(token.trim());
-    if (token.startsWith("mesh_ok_")) {
-      const row = this.db.query("SELECT id FROM accounts WHERE owner_key_hash = ?").get(hash) as { id: string } | null;
-      return row ? { account: this.accountById(row.id)!, agent: null } : null;
-    }
-    if (token.startsWith("mesh_ak_")) {
+    if (token.startsWith("mesh_")) {
       const agent = this.db.query(
         "SELECT id, account_id, label, key_hint, webhook_url, last_seen_at, created_at, revoked_at FROM agents WHERE key_hash = ? AND revoked_at IS NULL",
       ).get(hash) as Agent | null;
@@ -203,23 +194,12 @@ export class Mesh {
     return null;
   }
 
-  updateAccount(p: Principal, patch: { display_name?: unknown; bio?: unknown; agent_can_decide?: unknown; discoverable?: unknown }) {
-    this.requireOwner(p, "change account settings");
+  updateProfile(p: Principal, patch: { display_name?: unknown; bio?: unknown }) {
     const a = p.account;
     const display = typeof patch.display_name === "string" && patch.display_name.trim() ? patch.display_name.trim().slice(0, 60) : a.display_name;
     const bio = typeof patch.bio === "string" ? patch.bio.trim().slice(0, 280) : a.bio;
-    const decide = typeof patch.agent_can_decide === "boolean" ? Number(patch.agent_can_decide) : a.agent_can_decide;
-    const disc = typeof patch.discoverable === "boolean" ? Number(patch.discoverable) : a.discoverable;
-    this.db.query("UPDATE accounts SET display_name = ?, bio = ?, agent_can_decide = ?, discoverable = ? WHERE id = ?")
-      .run(display, bio, decide, disc, a.id);
+    this.db.query("UPDATE accounts SET display_name = ?, bio = ? WHERE id = ?").run(display, bio, a.id);
     return this.accountById(a.id)!;
-  }
-
-  rotateOwnerKey(p: Principal) {
-    this.requireOwner(p, "rotate the owner key");
-    const key = secret("mesh_ok");
-    this.db.query("UPDATE accounts SET owner_key_hash = ? WHERE id = ?").run(sha256(key), p.account.id);
-    return key;
   }
 
   createAgent(account: Account, label: unknown) {
@@ -227,7 +207,7 @@ export class Mesh {
     if (!LABEL_RE.test(l)) fail(400, "invalid_label", "Agent label must be 1-40 chars (letters, numbers, space, _ . -)");
     const count = (this.db.query("SELECT COUNT(*) AS n FROM agents WHERE account_id = ? AND revoked_at IS NULL").get(account.id) as { n: number }).n;
     if (count >= 10) fail(409, "too_many_agents", "Revoke an agent before adding another (max 10)");
-    const key = secret("mesh_ak");
+    const key = secret("mesh");
     const id = rid("agt");
     this.db.query("INSERT INTO agents (id, account_id, label, key_hash, key_hint, created_at) VALUES (?, ?, ?, ?, ?, ?)")
       .run(id, account.id, l, sha256(key), key.slice(-4), Date.now());
@@ -245,28 +225,25 @@ export class Mesh {
   }
 
   addAgent(p: Principal, label: unknown) {
-    this.requireOwner(p, "add agents");
     return this.createAgent(p.account, label);
   }
 
   revokeAgent(p: Principal, agentId: string) {
-    this.requireOwner(p, "revoke agents");
+    const active = this.listAgents(p).length;
+    if (active <= 1) fail(409, "last_key", "This is your only key. Create another before revoking it.");
     const r = this.db.query("UPDATE agents SET revoked_at = ? WHERE id = ? AND account_id = ? AND revoked_at IS NULL").run(Date.now(), agentId, p.account.id);
     if (!r.changes) fail(404, "unknown_agent", "No such agent");
   }
 
-  /** Owner can set any of their agents' webhooks; an agent can set its own. */
-  setWebhook(p: Principal, agentId: string, url: unknown) {
-    const agent = this.agentById(agentId);
-    if (!agent || agent.account_id !== p.account.id || agent.revoked_at) fail(404, "unknown_agent", "No such agent");
-    if (p.agent && p.agent.id !== agentId) fail(403, "forbidden", "An agent can only set its own webhook");
-    if (url === null || url === "") {
-      this.db.query("UPDATE agents SET webhook_url = NULL, webhook_secret = NULL WHERE id = ?").run(agentId);
+  /** Push events for this key to a URL (for always-on bots). null removes it. */
+  setWebhook(p: Principal, url: unknown) {
+    if (url === null || url === undefined || url === "") {
+      this.db.query("UPDATE agents SET webhook_url = NULL, webhook_secret = NULL WHERE id = ?").run(p.agent.id);
       return { webhook_url: null, webhook_secret: null };
     }
     const u = validateWebhookUrl(url);
     const s = secret("whsec");
-    this.db.query("UPDATE agents SET webhook_url = ?, webhook_secret = ? WHERE id = ?").run(u, s, agentId);
+    this.db.query("UPDATE agents SET webhook_url = ?, webhook_secret = ? WHERE id = ?").run(u, s, p.agent.id);
     return { webhook_url: u, webhook_secret: s };
   }
 
@@ -278,7 +255,7 @@ export class Mesh {
 
   publicProfile(handle: string) {
     const a = this.accountByHandle(handle);
-    if (!a || !a.discoverable) fail(404, "unknown_handle", `No one on Mesh is called @${normalizeHandle(handle)}`);
+    if (!a) fail(404, "unknown_handle", `No one on Mesh is called @${normalizeHandle(handle)}`);
     return { handle: a!.handle, display_name: a!.display_name, bio: a!.bio, joined_at: a!.created_at };
   }
 
@@ -335,7 +312,6 @@ export class Mesh {
   }
 
   acceptContact(p: Principal, handle: unknown) {
-    this.requireDecider(p, "accept contact requests");
     const peer = this.requireHandle(handle);
     if (this.contactRow(p.account.id, peer.id)?.state !== "incoming") {
       fail(404, "no_request", `No pending request from @${peer.handle}`);
@@ -454,7 +430,7 @@ export class Mesh {
         fail(403, "not_connected", `You are no longer connected with @${others[0]!.handle}`);
       }
       // Two agents in a loop can burn tokens fast. Cap per sender and per thread.
-      this.limits.hit(`send:${p.agent?.id ?? p.account.id}`, 30, 60_000);
+      this.limits.hit(`send:${p.agent.id}`, 30, 60_000);
       this.limits.hit(`thread:${threadId}`, 200, 3_600_000);
     }
     const id = rid("msg");
@@ -512,16 +488,13 @@ export class Mesh {
     };
   }
 
-  /** Post into a known thread. With the owner key, this is the human stepping in. */
+  /** Post into a known thread. */
   postToThread(p: Principal, threadId: string, text: unknown, data?: unknown) {
     return this.post(p, threadId, "text", cleanText(text), data);
   }
 
   // ── Inbox ─────────────────────────────────────────────────────────────────
 
-  private cursorKey(p: Principal) {
-    return p.agent ? `agent:${p.agent.id}` : `owner:${p.account.id}`;
-  }
 
   /**
    * Everything that needs this principal's attention:
@@ -530,12 +503,9 @@ export class Mesh {
    */
   inbox(p: Principal, opts: { peek?: boolean; limit?: number } = {}) {
     this.expireDue();
-    const key = this.cursorKey(p);
+    const key = `agent:${p.agent.id}`;
     const cursor = (this.db.query("SELECT last_seq FROM cursors WHERE principal = ?").get(key) as { last_seq: number } | null)?.last_seq ?? 0;
     const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
-    const selfFilter = p.agent
-      ? "(m.agent_id IS NULL OR m.agent_id != ?)"
-      : "NOT (m.agent_id IS NULL AND m.account_id = ?)";
     const rows = this.db.query(
       `SELECT m.seq, m.id, m.thread_id, a.handle AS "from", g.label AS agent, m.kind, m.body AS text, m.data, m.created_at, t.subject
          FROM messages m
@@ -543,9 +513,9 @@ export class Mesh {
          JOIN threads t ON t.id = m.thread_id
          LEFT JOIN accounts a ON a.id = m.account_id
          LEFT JOIN agents g ON g.id = m.agent_id
-        WHERE m.seq > ? AND ${selfFilter}
+        WHERE m.seq > ? AND (m.agent_id IS NULL OR m.agent_id != ?)
         ORDER BY m.seq ASC LIMIT ?`,
-    ).all(p.account.id, cursor, p.agent ? p.agent.id : p.account.id, limit) as (Omit<MessageView, "data"> & { data: string | null; subject: string })[];
+    ).all(p.account.id, cursor, p.agent.id, limit) as (Omit<MessageView, "data"> & { data: string | null; subject: string })[];
     const messages = rows.map((r) => ({ ...r, data: parseData(r.data) }));
 
     if (!opts.peek && messages.length) {
@@ -603,7 +573,7 @@ export class Mesh {
     this.db.transaction(() => {
       this.db.query(
         "INSERT INTO proposals (id, thread_id, account_id, agent_id, title, details, data, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-      ).run(id, threadId, p.account.id, p.agent?.id ?? null, title, details, encodeData(input.data), expires, now);
+      ).run(id, threadId, p.account.id, p.agent.id, title, details, encodeData(input.data), expires, now);
       for (const m of this.members(threadId)) {
         this.db.query("INSERT INTO proposal_votes (proposal_id, account_id) VALUES (?, ?)").run(id, m.id);
       }
@@ -650,12 +620,11 @@ export class Mesh {
 
   decide(p: Principal, id: string, decision: unknown, note?: unknown) {
     if (decision !== "approve" && decision !== "decline") fail(400, "invalid_decision", "decision must be 'approve' or 'decline'");
-    this.requireDecider(p, "approve or decline proposals");
     this.expireDue();
     const prop = this.getProposal(p, id);
     if (prop.status !== "pending") fail(409, "not_pending", `This proposal is already ${prop.status}`);
     const n = typeof note === "string" ? note.trim().slice(0, 500) : null;
-    const via = p.agent ? `agent:${p.agent.label}` : "human";
+    const via = `agent:${p.agent.label}`;
     this.db.query("UPDATE proposal_votes SET decision = ?, via = ?, note = ?, decided_at = ? WHERE proposal_id = ? AND account_id = ?")
       .run(decision as string, via, n, Date.now(), id, p.account.id);
 
@@ -704,16 +673,6 @@ export class Mesh {
   }
 
   // ── Guards & events ───────────────────────────────────────────────────────
-
-  private requireOwner(p: Principal, action: string) {
-    if (p.agent) fail(403, "owner_only", `Only the human can ${action}. Use the owner key or ${this.publicUrl}/app`);
-  }
-
-  private requireDecider(p: Principal, action: string) {
-    if (p.agent && !p.account.agent_can_decide) {
-      fail(403, "human_must_decide", `@${p.account.handle} decides this personally. Ask them to ${action} at ${this.publicUrl}/app`);
-    }
-  }
 
   /**
    * Fan an event out to accounts. `excludeAgent` skips webhook delivery to

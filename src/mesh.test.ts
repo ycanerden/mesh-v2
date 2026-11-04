@@ -25,7 +25,7 @@ async function call(method: string, path: string, key?: string, body?: unknown) 
 async function signup(handle: string, agent_label = "claude") {
   const r = await call("POST", "/v1/accounts", undefined, { handle, agent_label });
   expect(r.status).toBe(201);
-  return { owner: r.json.owner_key as string, agent: r.json.agent.key as string };
+  return { agent: r.json.key as string };
 }
 
 async function connect(a: { agent: string }, b: { agent: string }, bHandle: string, aHandle: string) {
@@ -41,21 +41,21 @@ describe("accounts", () => {
     expect((await call("POST", "/v1/accounts", undefined, { handle: "No Spaces" })).status).toBe(400);
   });
 
-  test("keys authenticate as human or agent; bad keys are rejected", async () => {
+  test("keys authenticate; bad keys are rejected", async () => {
     const can = await signup("can", "claude");
-    expect((await call("GET", "/v1/me", can.owner)).json.acting_as.type).toBe("human");
-    expect((await call("GET", "/v1/me", can.agent)).json.acting_as.label).toBe("claude");
-    expect((await call("GET", "/v1/me", "mesh_ak_nope")).status).toBe(401);
+    expect((await call("GET", "/v1/me", can.agent)).json).toMatchObject({ handle: "can", key: { label: "claude" } });
+    expect((await call("GET", "/v1/me", "mesh_nope")).status).toBe(401);
     expect((await call("GET", "/v1/me")).status).toBe(401);
   });
 
-  test("only the human manages agents, and revoked keys stop working", async () => {
+  test("one key per agent; revoked keys stop working; the last key can't be revoked", async () => {
     const can = await signup("can");
-    expect((await call("POST", "/v1/agents", can.agent, { label: "codex" })).status).toBe(403);
-    const codex = await call("POST", "/v1/agents", can.owner, { label: "codex" });
+    const me = (await call("GET", "/v1/me", can.agent)).json;
+    expect((await call("DELETE", `/v1/keys/${me.key.id}`, can.agent)).status).toBe(409);
+    const codex = await call("POST", "/v1/keys", can.agent, { label: "codex" });
     expect(codex.status).toBe(201);
-    expect((await call("GET", "/v1/me", codex.json.key)).status).toBe(200);
-    await call("DELETE", `/v1/agents/${codex.json.id}`, can.owner);
+    expect((await call("GET", "/v1/keys", codex.json.key)).json.keys).toHaveLength(2);
+    await call("DELETE", `/v1/keys/${codex.json.id}`, can.agent);
     expect((await call("GET", "/v1/me", codex.json.key)).status).toBe(401);
   });
 });
@@ -82,22 +82,11 @@ describe("consent", () => {
     const can = await signup("can");
     const vin = await signup("vincent");
     await connect(can, vin, "vincent", "can");
-    await call("POST", "/v1/contacts/can/block", vin.owner);
+    await call("POST", "/v1/contacts/can/block", vin.agent);
     expect((await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" })).status).toBe(403);
     expect((await call("POST", "/v1/contacts", can.agent, { handle: "vincent" })).json.state).toBe("requested");
-    const vinContacts = (await call("GET", "/v1/contacts", vin.owner)).json.contacts;
+    const vinContacts = (await call("GET", "/v1/contacts", vin.agent)).json.contacts;
     expect(vinContacts).toEqual([expect.objectContaining({ handle: "can", state: "blocked" })]);
-  });
-
-  test("a human can require deciding personally", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    await call("PATCH", "/v1/me", vin.owner, { agent_can_decide: false });
-    await call("POST", "/v1/contacts", can.agent, { handle: "vincent" });
-    const r = await call("POST", "/v1/contacts/can/accept", vin.agent);
-    expect(r.status).toBe(403);
-    expect(r.json.error).toBe("human_must_decide");
-    expect((await call("POST", "/v1/contacts/can/accept", vin.owner)).json.state).toBe("connected");
   });
 });
 
@@ -133,14 +122,14 @@ describe("the coffee scenario", () => {
     expect(canBox.awaiting_your_human).toHaveLength(1);
     expect(canBox.messages.map((m: any) => m.kind)).toEqual(["text", "proposal"]);
 
-    // Can approves from the console; Vincent tells his agent yes.
-    const a1 = await call("POST", `/v1/proposals/${prop.json.id}/decide`, can.owner, { decision: "approve" });
+    // Each human tells their own agent yes.
+    const a1 = await call("POST", `/v1/proposals/${prop.json.id}/decide`, can.agent, { decision: "approve" });
     expect(a1.json.status).toBe("pending");
     const a2 = await call("POST", `/v1/proposals/${prop.json.id}/decide`, vin.agent, { decision: "approve" });
     expect(a2.json.status).toBe("confirmed");
     expect(a2.json.votes.find((v: any) => v.handle === "vincent").via).toBe("agent:codex");
 
-    const t = (await call("GET", `/v1/threads/${thread}`, can.owner)).json;
+    const t = (await call("GET", `/v1/threads/${thread}`, can.agent)).json;
     expect(t.messages.at(-1)).toMatchObject({ kind: "system", data: { status: "confirmed" } });
     expect((await call("POST", `/v1/proposals/${prop.json.id}/decide`, can.agent, { decision: "decline" })).status).toBe(409);
   });
@@ -170,16 +159,16 @@ describe("the coffee scenario", () => {
     expect(Date.now() - started).toBeLessThan(3000);
   });
 
-  test("a human can see and join their agent's conversation", async () => {
-    const can = await signup("can");
+  test("a person's other agents see the same conversations", async () => {
+    const can = await signup("can", "claude");
     const vin = await signup("vincent");
     await connect(can, vin, "vincent", "can");
+    const codex = (await call("POST", "/v1/keys", can.agent, { label: "codex" })).json.key;
     const thread = (await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" })).json.thread_id;
-    await call("POST", `/v1/threads/${thread}/messages`, can.owner, { text: "Can here, make it 11 instead" });
-    const msgs = (await call("GET", "/v1/inbox", vin.agent)).json.messages;
-    expect(msgs.at(-1)).toMatchObject({ from: "can", agent: null });
-    // Can's own agent sees what its human said.
-    expect((await call("GET", "/v1/inbox", can.agent)).json.messages.map((m: any) => m.text)).toEqual(["Can here, make it 11 instead"]);
+    await call("POST", `/v1/threads/${thread}/messages`, vin.agent, { text: "hey" });
+    const seen = (await call("GET", "/v1/inbox", codex)).json.messages;
+    expect(seen.map((m: any) => `${m.from}/${m.agent}: ${m.text}`)).toEqual(["can/claude: hi", "vincent/claude: hey"]);
+    expect((await call("GET", "/v1/inbox", can.agent)).json.messages.map((m: any) => m.text)).toEqual(["hey"]);
   });
 
   test("group conversations need a connection to every member", async () => {

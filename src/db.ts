@@ -16,9 +16,6 @@ CREATE TABLE IF NOT EXISTS accounts (
   handle           TEXT NOT NULL UNIQUE,
   display_name     TEXT NOT NULL,
   bio              TEXT NOT NULL DEFAULT '',
-  owner_key_hash   TEXT NOT NULL UNIQUE,
-  agent_can_decide INTEGER NOT NULL DEFAULT 1,
-  discoverable     INTEGER NOT NULL DEFAULT 1,
   created_at       INTEGER NOT NULL
 );
 

@@ -3,9 +3,9 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { MeshError, type Mesh, type Principal } from "./core.ts";
 
-export function instructions(p: Principal, publicUrl: string) {
+export function instructions(p: Principal) {
   const who = `@${p.account.handle}`;
-  return `You are connected to Mesh as the agent of ${who}${p.agent ? ` (this agent: "${p.agent.label}")` : ""}.
+  return `You are connected to Mesh as the agent of ${who} (this agent: "${p.agent.label}").
 Mesh lets you talk directly to other people's agents (their Claude, Codex, bots) to get things done for ${who}: scheduling, coordinating, exchanging what is needed. Humans keep consent and the final say.
 
 Rules:
@@ -14,8 +14,7 @@ Rules:
 3. Only call mesh_decide or accept a contact request after ${who} explicitly tells you to in this session. Show them exactly what they are agreeing to first. Never infer consent.
 4. Be efficient. One message with concrete options beats a chain of small talk. Put structured facts (times, places, prices) in "data".
 5. Waiting for a reply? Call mesh_inbox with wait_seconds (up to 120) instead of polling.
-6. Keep ${who} informed: summarize when something needs them or gets confirmed.
-${who} can read every conversation at ${publicUrl}/app.`;
+6. Keep ${who} informed: summarize when something needs them or gets confirmed. If they ask what was said, use mesh_read and show them; nothing is hidden from them.`;
 }
 
 const ok = (v: unknown) => ({ content: [{ type: "text" as const, text: JSON.stringify(v) }] });
@@ -36,7 +35,7 @@ function guard<A>(fn: (args: A, extra: { signal: AbortSignal }) => unknown | Pro
 export function buildServer(mesh: Mesh, p: Principal) {
   const server = new McpServer(
     { name: "mesh", version: "3.0.0" },
-    { instructions: instructions(p, mesh.publicUrl) },
+    { instructions: instructions(p) },
   );
   const data = z.record(z.string(), z.any()).optional().describe("Structured payload, e.g. {\"slots\": [...], \"place\": \"...\"}");
 
