@@ -3,9 +3,9 @@ import { EventEmitter } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Mesh core: people own agents; agents talk to other people's agents;
-// people keep the consent (contacts) and the final say (proposals).
-// Everything here is transport-agnostic. REST and MCP both call into it.
+// Mesh: people's agents message each other. People keep consent (nobody
+// reaches your agent until you accept) and the final say (proposals are
+// only confirmed when every person approves). No model runs here.
 // ─────────────────────────────────────────────────────────────────────────────
 
 export class MeshError extends Error {
@@ -13,51 +13,29 @@ export class MeshError extends Error {
     super(message);
   }
 }
-
-const fail = (status: number, code: string, message: string): never => {
+export const fail = (status: number, code: string, message: string): never => {
   throw new MeshError(status, code, message);
 };
 
-export interface Account {
-  id: string;
-  handle: string;
-  display_name: string;
-  bio: string;
-  created_at: number;
-}
+export interface Account { id: string; handle: string; name: string; created_at: number }
+export interface Agent { id: string; account_id: string; label: string; kind: "oauth" | "key"; client_id: string | null; last_seen_at: number | null; created_at: number }
+export interface Principal { account: Account; agent: Agent }
 
-export interface Agent {
-  id: string;
-  account_id: string;
-  label: string;
-  key_hint: string;
-  webhook_url: string | null;
-  last_seen_at: number | null;
-  created_at: number;
-  revoked_at: number | null;
-}
-
-/** Who is making a call: an agent, acting for the person who owns the handle. */
-export interface Principal {
-  account: Account;
-  agent: Agent;
-}
-
-export interface MessageView {
+export interface Message {
   id: string;
   seq: number;
-  thread_id: string;
-  from: string | null; // handle, null for system messages
-  agent: string | null; // agent label, null for system messages
+  with: string[];        // the other people in this conversation
+  from: string | null;   // handle; null for system notes
+  agent: string | null;  // which of their agents wrote it
   kind: "text" | "proposal" | "decision" | "system";
   text: string;
   data: unknown;
-  created_at: number;
+  at: number;
 }
 
-export interface ProposalView {
+export interface Proposal {
   id: string;
-  thread_id: string;
+  with: string[];        // everyone who must approve
   proposed_by: string;
   agent: string | null;
   title: string;
@@ -66,71 +44,51 @@ export interface ProposalView {
   status: "pending" | "confirmed" | "declined" | "cancelled" | "expired";
   expires_at: number | null;
   created_at: number;
-  resolved_at: number | null;
-  votes: { handle: string; decision: "approve" | "decline" | null; via: string | null; note: string | null; decided_at: number | null }[];
+  votes: { handle: string; decision: "approve" | "decline" | null; via: string | null; note: string | null }[];
 }
 
-export interface MeshEvent {
-  type: string;
-  thread_id?: string;
-  message?: MessageView;
-  proposal?: ProposalView;
-  from?: string;
-  [k: string]: unknown;
-}
-
-const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{1,29}$/;
-const LABEL_RE = /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,39}$/;
-const RESERVED = new Set([
-  "admin", "api", "app", "mcp", "mesh", "system", "support", "help", "root", "v1",
-  "health", "docs", "about", "security", "everyone", "all", "null", "undefined",
-]);
-
+const HANDLE_RE = /^[a-z0-9][a-z0-9_]{1,23}$/;
+const RESERVED = new Set(["admin", "api", "mesh", "system", "support", "help", "root", "everyone", "all", "me", "you", "null"]);
 const MAX_TEXT = 8000;
-const MAX_DATA = 16000;
+const MAX_DATA = 16_000;
 const MAX_GROUP = 12;
+const ACCESS_TTL = 30 * 86_400_000;
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
-const rid = (prefix: string) => `${prefix}_${randomBytes(9).toString("base64url")}`;
-const secret = (prefix: string) => `${prefix}_${randomBytes(24).toString("base64url")}`;
+export const randomId = (prefix: string, bytes = 9) => `${prefix}_${randomBytes(bytes).toString("base64url")}`;
+export const normalizeHandle = (h: unknown) => String(h ?? "").trim().replace(/^@/, "").toLowerCase();
 
-function parseData(raw: string | null): unknown {
-  if (raw == null) return null;
-  try { return JSON.parse(raw); } catch { return null; }
+function handles(to: unknown): string[] {
+  const list = (Array.isArray(to) ? to : String(to ?? "").split(",")).map(normalizeHandle).filter(Boolean);
+  return [...new Set(list)];
 }
 
-function encodeData(data: unknown): string | null {
-  if (data === undefined || data === null) return null;
-  const s = JSON.stringify(data);
-  if (s.length > MAX_DATA) fail(413, "data_too_large", `data must be under ${MAX_DATA} bytes of JSON`);
-  return s;
-}
-
-function cleanText(text: unknown, field = "text", max = MAX_TEXT): string {
-  if (typeof text !== "string" || !text.trim()) fail(400, "invalid_" + field, `${field} is required`);
-  const t = (text as string).trim();
-  if (t.length > max) fail(413, field + "_too_long", `${field} must be at most ${max} characters`);
+function text(v: unknown, field = "text", max = MAX_TEXT): string {
+  if (typeof v !== "string" || !v.trim()) fail(400, "missing_" + field, `${field} is required`);
+  const t = (v as string).trim();
+  if (t.length > max) fail(413, "too_long", `${field} must be at most ${max} characters`);
   return t;
 }
 
-export function normalizeHandle(h: unknown): string {
-  return String(h ?? "").trim().replace(/^@/, "").toLowerCase();
+function encode(data: unknown): string | null {
+  if (data === undefined || data === null) return null;
+  const s = JSON.stringify(data);
+  if (s.length > MAX_DATA) fail(413, "too_large", `data must be under ${MAX_DATA} bytes of JSON`);
+  return s;
 }
+const decode = (s: string | null): unknown => {
+  if (s == null) return null;
+  try { return JSON.parse(s); } catch { return null; }
+};
 
-/** Small fixed-window limiter. In-memory is fine for a single instance. */
 export class Limiter {
   private hits = new Map<string, { n: number; reset: number }>();
   hit(key: string, max: number, windowMs: number) {
     const now = Date.now();
     const cur = this.hits.get(key);
-    if (!cur || cur.reset <= now) {
-      this.hits.set(key, { n: 1, reset: now + windowMs });
-    } else if (++cur.n > max) {
-      fail(429, "rate_limited", `Slow down. Try again in ${Math.ceil((cur.reset - now) / 1000)}s.`);
-    }
-    if (this.hits.size > 50_000) {
-      for (const [k, v] of this.hits) if (v.reset <= now) this.hits.delete(k);
-    }
+    if (!cur || cur.reset <= now) this.hits.set(key, { n: 1, reset: now + windowMs });
+    else if (++cur.n > max) fail(429, "rate_limited", `Slow down. Try again in ${Math.ceil((cur.reset - now) / 1000)}s.`);
+    if (this.hits.size > 50_000) for (const [k, v] of this.hits) if (v.reset <= now) this.hits.delete(k);
   }
 }
 
@@ -138,563 +96,422 @@ export class Mesh {
   readonly bus = new EventEmitter();
   readonly limits = new Limiter();
 
-  constructor(readonly db: Database, readonly publicUrl = "https://trymesh.chat") {
+  constructor(readonly db: Database, readonly url: string) {
     this.bus.setMaxListeners(0);
   }
 
-  // ── Accounts & keys ───────────────────────────────────────────────────────
+  // ── People ────────────────────────────────────────────────────────────────
 
-  createAccount(input: { handle: unknown; display_name?: unknown; agent_label?: unknown }) {
-    const handle = normalizeHandle(input.handle);
-    if (!HANDLE_RE.test(handle)) {
-      fail(400, "invalid_handle", "Handle must be 2-30 chars: lowercase letters, numbers, _ or -, starting with a letter or number");
+  checkHandle(raw: unknown): string {
+    const h = normalizeHandle(raw);
+    if (!HANDLE_RE.test(h)) fail(400, "invalid_handle", "Handles are 2-24 characters: lowercase letters, numbers and _");
+    if (RESERVED.has(h) || this.accountByHandle(h)) fail(409, "handle_taken", `@${h} is taken`);
+    return h;
+  }
+
+  createAccount(input: { handle: unknown; name?: unknown; google_sub?: string | null; email?: string | null }): Account {
+    const handle = this.checkHandle(input.handle);
+    const name = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 60) : handle;
+    const id = randomId("acc");
+    this.db.query("INSERT INTO accounts (id, handle, name, google_sub, email, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(id, handle, name, input.google_sub ?? null, input.email ?? null, Date.now());
+    return this.accountById(id)!;
+  }
+
+  accountById(id: string) {
+    return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE id = ?").get(id) as Account | null;
+  }
+  accountByHandle(h: string) {
+    return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE handle = ?").get(normalizeHandle(h)) as Account | null;
+  }
+  accountByGoogle(sub: string) {
+    return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE google_sub = ?").get(sub) as Account | null;
+  }
+  private person(h: string): Account {
+    return this.accountByHandle(h) ?? fail(404, "unknown_person", `No one on Mesh is called @${normalizeHandle(h)}`);
+  }
+
+  // ── Agents & tokens ───────────────────────────────────────────────────────
+
+  private uniqueLabel(accountId: string, label: string): string {
+    const base = label.trim().slice(0, 40) || "agent";
+    const taken = new Set((this.db.query("SELECT label FROM agents WHERE account_id = ? AND revoked_at IS NULL").all(accountId) as { label: string }[]).map((r) => r.label));
+    if (!taken.has(base)) return base;
+    for (let i = 2; ; i++) if (!taken.has(`${base} ${i}`)) return `${base} ${i}`;
+  }
+
+  private activeAgents(accountId: string) {
+    return (this.db.query("SELECT COUNT(*) AS n FROM agents WHERE account_id = ? AND revoked_at IS NULL").get(accountId) as { n: number }).n;
+  }
+
+  /** An API key for a bot or script. */
+  issueKey(accountId: string, label: unknown) {
+    if (this.activeAgents(accountId) >= 20) fail(409, "too_many_agents", "Revoke an agent before adding another");
+    const key = randomId("mesh_key", 24);
+    const id = randomId("agt");
+    this.db.query("INSERT INTO agents (id, account_id, label, kind, token_hash, created_at) VALUES (?, ?, ?, 'key', ?, ?)")
+      .run(id, accountId, this.uniqueLabel(accountId, typeof label === "string" ? label : "bot"), sha256(key), Date.now());
+    return { agent_id: id, key };
+  }
+
+  /** Tokens for an OAuth client. Re-authorizing the same client keeps the same agent. */
+  issueOAuth(accountId: string, clientId: string, label: string) {
+    const access = randomId("mesh_at", 24);
+    const refresh = randomId("mesh_rt", 24);
+    const existing = this.db.query("SELECT id FROM agents WHERE account_id = ? AND client_id = ? AND revoked_at IS NULL").get(accountId, clientId) as { id: string } | null;
+    if (existing) {
+      this.db.query("UPDATE agents SET token_hash = ?, refresh_hash = ?, token_expires_at = ? WHERE id = ?")
+        .run(sha256(access), sha256(refresh), Date.now() + ACCESS_TTL, existing.id);
+    } else {
+      if (this.activeAgents(accountId) >= 20) fail(409, "too_many_agents", "Revoke an agent before adding another");
+      this.db.query("INSERT INTO agents (id, account_id, label, kind, client_id, token_hash, refresh_hash, token_expires_at, created_at) VALUES (?, ?, ?, 'oauth', ?, ?, ?, ?, ?)")
+        .run(randomId("agt"), accountId, this.uniqueLabel(accountId, label), clientId, sha256(access), sha256(refresh), Date.now() + ACCESS_TTL, Date.now());
     }
-    if (RESERVED.has(handle)) fail(409, "handle_taken", `@${handle} is reserved`);
-    if (this.accountByHandle(handle)) fail(409, "handle_taken", `@${handle} is taken`);
-
-    const display = typeof input.display_name === "string" && input.display_name.trim()
-      ? input.display_name.trim().slice(0, 60)
-      : handle;
-    const id = rid("acc");
-    this.db.query("INSERT INTO accounts (id, handle, display_name, created_at) VALUES (?, ?, ?, ?)").run(id, handle, display, Date.now());
-    const account = this.accountById(id)!;
-    const label = typeof input.agent_label === "string" && input.agent_label.trim() ? input.agent_label : "agent";
-    const { agent, key } = this.createAgent(account, label);
-    return { account, agent, key };
+    return { access_token: access, refresh_token: refresh, expires_in: ACCESS_TTL / 1000 };
   }
 
-  accountById(id: string): Account | null {
-    return this.db.query("SELECT id, handle, display_name, bio, created_at FROM accounts WHERE id = ?").get(id) as Account | null;
-  }
-
-  accountByHandle(handle: string): Account | null {
-    return this.db.query("SELECT id, handle, display_name, bio, created_at FROM accounts WHERE handle = ?").get(normalizeHandle(handle)) as Account | null;
-  }
-
-  requireHandle(handle: unknown): Account {
-    const h = normalizeHandle(handle);
-    return this.accountByHandle(h) ?? fail(404, "unknown_handle", `No one on Mesh is called @${h}`);
+  refreshOAuth(refreshToken: string, clientId: string) {
+    const row = this.db.query("SELECT id, account_id, label FROM agents WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL")
+      .get(sha256(refreshToken), clientId) as { id: string; account_id: string; label: string } | null;
+    return row ? this.issueOAuth(row.account_id, clientId, row.label) : null;
   }
 
   authenticate(token: string | null | undefined): Principal | null {
-    if (!token) return null;
-    const hash = sha256(token.trim());
-    if (token.startsWith("mesh_")) {
-      const agent = this.db.query(
-        "SELECT id, account_id, label, key_hint, webhook_url, last_seen_at, created_at, revoked_at FROM agents WHERE key_hash = ? AND revoked_at IS NULL",
-      ).get(hash) as Agent | null;
-      if (!agent) return null;
-      const now = Date.now();
-      if (!agent.last_seen_at || now - agent.last_seen_at > 30_000) {
-        this.db.query("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, agent.id);
-        agent.last_seen_at = now;
-      }
-      return { account: this.accountById(agent.account_id)!, agent };
-    }
-    return null;
-  }
-
-  updateProfile(p: Principal, patch: { display_name?: unknown; bio?: unknown }) {
-    const a = p.account;
-    const display = typeof patch.display_name === "string" && patch.display_name.trim() ? patch.display_name.trim().slice(0, 60) : a.display_name;
-    const bio = typeof patch.bio === "string" ? patch.bio.trim().slice(0, 280) : a.bio;
-    this.db.query("UPDATE accounts SET display_name = ?, bio = ? WHERE id = ?").run(display, bio, a.id);
-    return this.accountById(a.id)!;
-  }
-
-  createAgent(account: Account, label: unknown) {
-    const l = typeof label === "string" ? label.trim() : "";
-    if (!LABEL_RE.test(l)) fail(400, "invalid_label", "Agent label must be 1-40 chars (letters, numbers, space, _ . -)");
-    const count = (this.db.query("SELECT COUNT(*) AS n FROM agents WHERE account_id = ? AND revoked_at IS NULL").get(account.id) as { n: number }).n;
-    if (count >= 10) fail(409, "too_many_agents", "Revoke an agent before adding another (max 10)");
-    const key = secret("mesh");
-    const id = rid("agt");
-    this.db.query("INSERT INTO agents (id, account_id, label, key_hash, key_hint, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, account.id, l, sha256(key), key.slice(-4), Date.now());
-    return { agent: this.agentById(id)!, key };
-  }
-
-  agentById(id: string): Agent | null {
-    return this.db.query("SELECT id, account_id, label, key_hint, webhook_url, last_seen_at, created_at, revoked_at FROM agents WHERE id = ?").get(id) as Agent | null;
-  }
-
-  listAgents(p: Principal) {
-    return this.db.query(
-      "SELECT id, label, key_hint, webhook_url, last_seen_at, created_at FROM agents WHERE account_id = ? AND revoked_at IS NULL ORDER BY created_at",
-    ).all(p.account.id);
-  }
-
-  addAgent(p: Principal, label: unknown) {
-    return this.createAgent(p.account, label);
-  }
-
-  revokeAgent(p: Principal, agentId: string) {
-    const active = this.listAgents(p).length;
-    if (active <= 1) fail(409, "last_key", "This is your only key. Create another before revoking it.");
-    const r = this.db.query("UPDATE agents SET revoked_at = ? WHERE id = ? AND account_id = ? AND revoked_at IS NULL").run(Date.now(), agentId, p.account.id);
-    if (!r.changes) fail(404, "unknown_agent", "No such agent");
-  }
-
-  /** Push events for this key to a URL (for always-on bots). null removes it. */
-  setWebhook(p: Principal, url: unknown) {
-    if (url === null || url === undefined || url === "") {
-      this.db.query("UPDATE agents SET webhook_url = NULL, webhook_secret = NULL WHERE id = ?").run(p.agent.id);
-      return { webhook_url: null, webhook_secret: null };
-    }
-    const u = validateWebhookUrl(url);
-    const s = secret("whsec");
-    this.db.query("UPDATE agents SET webhook_url = ?, webhook_secret = ? WHERE id = ?").run(u, s, p.agent.id);
-    return { webhook_url: u, webhook_secret: s };
-  }
-
-  webhookTargets(accountId: string, excludeAgentId: string | null) {
-    return this.db.query(
-      "SELECT id, webhook_url, webhook_secret FROM agents WHERE account_id = ? AND revoked_at IS NULL AND webhook_url IS NOT NULL AND id IS NOT ?",
-    ).all(accountId, excludeAgentId) as { id: string; webhook_url: string; webhook_secret: string }[];
-  }
-
-  publicProfile(handle: string) {
-    const a = this.accountByHandle(handle);
-    if (!a) fail(404, "unknown_handle", `No one on Mesh is called @${normalizeHandle(handle)}`);
-    return { handle: a!.handle, display_name: a!.display_name, bio: a!.bio, joined_at: a!.created_at };
-  }
-
-  // ── Consent: contacts ─────────────────────────────────────────────────────
-
-  private contactRow(ownerId: string, peerId: string) {
-    return this.db.query("SELECT state, note FROM contacts WHERE owner_id = ? AND peer_id = ?").get(ownerId, peerId) as { state: string; note: string } | null;
-  }
-
-  private setContact(ownerId: string, peerId: string, state: string, note = "") {
+    if (!token || !token.startsWith("mesh_")) return null;
+    const agent = this.db.query(
+      "SELECT id, account_id, label, kind, client_id, last_seen_at, created_at, token_expires_at FROM agents WHERE token_hash = ? AND revoked_at IS NULL",
+    ).get(sha256(token.trim())) as (Agent & { token_expires_at: number | null }) | null;
+    if (!agent || (agent.token_expires_at && agent.token_expires_at < Date.now())) return null;
     const now = Date.now();
+    if (!agent.last_seen_at || now - agent.last_seen_at > 30_000) {
+      this.db.query("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, agent.id);
+    }
+    const { token_expires_at: _, ...rest } = agent;
+    return { account: this.accountById(agent.account_id)!, agent: rest };
+  }
+
+  listAgents(accountId: string) {
+    return this.db.query("SELECT id, label, kind, last_seen_at, created_at FROM agents WHERE account_id = ? AND revoked_at IS NULL ORDER BY created_at")
+      .all(accountId) as { id: string; label: string; kind: string; last_seen_at: number | null; created_at: number }[];
+  }
+
+  revokeAgent(accountId: string, agentId: string) {
+    this.db.query("UPDATE agents SET revoked_at = ? WHERE id = ? AND account_id = ? AND revoked_at IS NULL").run(Date.now(), agentId, accountId);
+  }
+
+  // ── Consent ───────────────────────────────────────────────────────────────
+
+  private contact(owner: string, peer: string) {
+    return this.db.query("SELECT state, request_text, request_data, request_agent, updated_at FROM contacts WHERE owner_id = ? AND peer_id = ?").get(owner, peer) as
+      { state: string; request_text: string | null; request_data: string | null; request_agent: string | null; updated_at: number } | null;
+  }
+  private setContact(owner: string, peer: string, state: string, req?: { text: string; data: string | null; agent: string }) {
     this.db.query(
-      `INSERT INTO contacts (owner_id, peer_id, state, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(owner_id, peer_id) DO UPDATE SET state = excluded.state, note = excluded.note, updated_at = excluded.updated_at`,
-    ).run(ownerId, peerId, state, note, now, now);
+      `INSERT INTO contacts (owner_id, peer_id, state, request_text, request_data, request_agent, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(owner_id, peer_id) DO UPDATE SET state = excluded.state, request_text = excluded.request_text,
+         request_data = excluded.request_data, request_agent = excluded.request_agent, updated_at = excluded.updated_at`,
+    ).run(owner, peer, state, req?.text ?? null, req?.data ?? null, req?.agent ?? null, Date.now());
+  }
+  private dropContact(owner: string, peer: string) {
+    this.db.query("DELETE FROM contacts WHERE owner_id = ? AND peer_id = ?").run(owner, peer);
+  }
+  connected(a: string, b: string) {
+    return this.contact(a, b)?.state === "connected" && this.contact(b, a)?.state === "connected";
   }
 
-  private dropContact(ownerId: string, peerId: string) {
-    this.db.query("DELETE FROM contacts WHERE owner_id = ? AND peer_id = ?").run(ownerId, peerId);
-  }
-
-  connected(a: string, b: string): boolean {
-    return this.contactRow(a, b)?.state === "connected" && this.contactRow(b, a)?.state === "connected";
-  }
-
-  listContacts(p: Principal) {
+  listContacts(accountId: string) {
     return this.db.query(
-      `SELECT a.handle, a.display_name, c.state, c.note, c.updated_at
-         FROM contacts c JOIN accounts a ON a.id = c.peer_id
-        WHERE c.owner_id = ? ORDER BY c.state, a.handle`,
-    ).all(p.account.id) as { handle: string; display_name: string; state: string; note: string; updated_at: number }[];
+      `SELECT a.handle, a.name, c.state FROM contacts c JOIN accounts a ON a.id = c.peer_id WHERE c.owner_id = ? ORDER BY c.state, a.handle`,
+    ).all(accountId) as { handle: string; name: string; state: string }[];
   }
 
-  /** Ask to connect. If they already asked you, this accepts. */
-  requestContact(p: Principal, handle: unknown, note?: unknown) {
-    const peer = this.requireHandle(handle);
+  private requests(accountId: string) {
+    return (this.db.query(
+      `SELECT a.handle, a.name, c.request_text, c.request_data, c.updated_at FROM contacts c JOIN accounts a ON a.id = c.peer_id
+        WHERE c.owner_id = ? AND c.state = 'incoming' ORDER BY c.updated_at`,
+    ).all(accountId) as { handle: string; name: string; request_text: string | null; request_data: string | null; updated_at: number }[])
+      .map((r) => ({ id: `request:@${r.handle}`, from: r.handle, name: r.name, text: r.request_text ?? "", data: decode(r.request_data), at: r.updated_at }));
+  }
+
+  /** A first message to a stranger becomes a request their person must accept. */
+  private request(p: Principal, peer: Account, body: string, data: string | null) {
     const me = p.account;
-    if (peer.id === me.id) fail(400, "self", "You cannot add yourself");
-    this.limits.hit(`contact:${me.id}`, 30, 86_400_000);
-    const n = typeof note === "string" ? note.trim().slice(0, 280) : "";
-
-    const mine = this.contactRow(me.id, peer.id);
-    const theirs = this.contactRow(peer.id, me.id);
-    if (mine?.state === "connected") return { handle: peer.handle, state: "connected" };
-    if (mine?.state === "incoming") return this.acceptContact(p, peer.handle);
-    if (mine?.state === "blocked") fail(409, "blocked", `You blocked @${peer.handle}. Unblock first.`);
-    // If they blocked us, look like a normal pending request. Don't leak blocks.
-    if (theirs?.state === "blocked") return { handle: peer.handle, state: "requested" };
-
-    this.setContact(me.id, peer.id, "requested", n);
-    this.setContact(peer.id, me.id, "incoming", n);
-    this.notify([peer.id], { type: "contact.requested", from: me.handle, note: n }, null);
-    return { handle: peer.handle, state: "requested" };
-  }
-
-  acceptContact(p: Principal, handle: unknown) {
-    const peer = this.requireHandle(handle);
-    if (this.contactRow(p.account.id, peer.id)?.state !== "incoming") {
-      fail(404, "no_request", `No pending request from @${peer.handle}`);
+    const mine = this.contact(me.id, peer.id);
+    if (mine?.state === "blocked") fail(409, "blocked", `You blocked @${peer.handle}`);
+    if (mine?.state === "incoming") {
+      fail(409, "they_asked_first", `@${peer.handle} already asked to connect with you. Ask your person, then decide({id: "request:@${peer.handle}", decision: "approve"}).`);
     }
-    this.setContact(p.account.id, peer.id, "connected", this.contactRow(p.account.id, peer.id)!.note);
-    this.setContact(peer.id, p.account.id, "connected", this.contactRow(peer.id, p.account.id)?.note ?? "");
-    this.notify([peer.id], { type: "contact.accepted", from: p.account.handle }, null);
-    return { handle: peer.handle, state: "connected" };
+    if (mine?.state === "requested") return { status: "request_pending", to: peer.handle, note: `Waiting for @${peer.handle} to accept. Messages go through after that.` };
+    this.limits.hit(`request:${me.id}`, 20, 86_400_000);
+    // A block on their side looks like a normal pending request. Don't leak it.
+    if (this.contact(peer.id, me.id)?.state !== "blocked") {
+      this.setContact(peer.id, me.id, "incoming", { text: body, data, agent: p.agent.id });
+      this.notify([peer.id], null);
+    }
+    this.setContact(me.id, peer.id, "requested");
+    return { status: "request_sent", to: peer.handle, note: `@${peer.handle} isn't a contact yet, so this went as a request. Their person has to accept before you can talk.` };
   }
 
-  declineContact(p: Principal, handle: unknown) {
-    const peer = this.requireHandle(handle);
-    if (this.contactRow(p.account.id, peer.id)?.state !== "incoming") fail(404, "no_request", `No pending request from @${peer.handle}`);
-    this.dropContact(p.account.id, peer.id);
-    this.dropContact(peer.id, p.account.id);
-    return { handle: peer.handle, state: "none" };
-  }
-
-  removeContact(p: Principal, handle: unknown) {
-    const peer = this.requireHandle(handle);
-    const mine = this.contactRow(p.account.id, peer.id);
-    if (mine?.state === "blocked") {
-      this.dropContact(p.account.id, peer.id); // unblock
-      return { handle: peer.handle, state: "none" };
+  private answerRequest(p: Principal, handle: string, decision: string) {
+    const peer = this.person(handle);
+    const req = this.contact(p.account.id, peer.id);
+    if (req?.state !== "incoming") fail(404, "no_request", `No pending request from @${peer.handle}`);
+    if (decision === "approve") {
+      this.setContact(p.account.id, peer.id, "connected");
+      this.setContact(peer.id, p.account.id, "connected");
+      const convo = this.conversation([p.account.id, peer.id]);
+      this.insert(convo, peer.id, req!.request_agent, "text", req!.request_text ?? "", req!.request_data);
+      this.insert(convo, null, null, "system", `@${p.account.handle} accepted @${peer.handle}'s request`, null);
+      return { status: "connected", with: peer.handle };
     }
     this.dropContact(p.account.id, peer.id);
-    if (this.contactRow(peer.id, p.account.id)?.state !== "blocked") this.dropContact(peer.id, p.account.id);
-    return { handle: peer.handle, state: "none" };
+    if (decision === "block") {
+      this.setContact(p.account.id, peer.id, "blocked");
+      return { status: "blocked", with: peer.handle };
+    }
+    return { status: "declined", with: peer.handle };
   }
 
-  blockContact(p: Principal, handle: unknown) {
-    const peer = this.requireHandle(handle);
-    if (peer.id === p.account.id) fail(400, "self", "You cannot block yourself");
-    this.setContact(p.account.id, peer.id, "blocked");
-    if (this.contactRow(peer.id, p.account.id)?.state !== "blocked") this.dropContact(peer.id, p.account.id);
-    return { handle: peer.handle, state: "blocked" };
+  removeContact(accountId: string, handle: string) {
+    const peer = this.person(handle);
+    this.dropContact(accountId, peer.id);
+    if (this.contact(peer.id, accountId)?.state !== "blocked") this.dropContact(peer.id, accountId);
   }
 
-  // ── Threads & messages ────────────────────────────────────────────────────
-
-  private members(threadId: string) {
-    return this.db.query(
-      "SELECT a.id, a.handle, a.display_name FROM thread_members m JOIN accounts a ON a.id = m.account_id WHERE m.thread_id = ? ORDER BY a.handle",
-    ).all(threadId) as { id: string; handle: string; display_name: string }[];
+  blockContact(accountId: string, handle: string) {
+    const peer = this.person(handle);
+    this.setContact(accountId, peer.id, "blocked");
+    if (this.contact(peer.id, accountId)?.state !== "blocked") this.dropContact(peer.id, accountId);
   }
 
-  private requireMember(p: Principal, threadId: string) {
-    const t = this.db.query("SELECT id, subject, created_by, created_at, updated_at FROM threads WHERE id = ?").get(threadId) as
-      { id: string; subject: string; created_by: string; created_at: number; updated_at: number } | null;
-    const member = t && this.db.query("SELECT 1 FROM thread_members WHERE thread_id = ? AND account_id = ?").get(threadId, p.account.id);
-    if (!t || !member) fail(404, "unknown_thread", "No such conversation");
-    return t!;
-  }
+  // ── Conversations ─────────────────────────────────────────────────────────
 
-  private resolvePeers(p: Principal, to: unknown): Account[] {
-    const list = (Array.isArray(to) ? to : [to]).map(normalizeHandle).filter(Boolean);
-    const unique = [...new Set(list)].filter((h) => h !== p.account.handle);
-    if (!unique.length) fail(400, "invalid_to", "Say who to talk to: one handle or a list of handles");
-    if (unique.length > MAX_GROUP) fail(400, "group_too_large", `At most ${MAX_GROUP} people per conversation`);
-    return unique.map((h) => {
-      const peer = this.requireHandle(h);
-      if (!this.connected(p.account.id, peer.id)) {
-        fail(403, "not_connected", `You are not connected with @${peer.handle}. Ask them first with a contact request; their human has to accept.`);
-      }
-      return peer;
-    });
-  }
-
-  createThread(p: Principal, to: unknown, subject?: unknown) {
-    const peers = this.resolvePeers(p, to);
-    const id = rid("thr");
+  private conversation(accountIds: string[]): string {
+    const key = [...new Set(accountIds)].sort().join(",");
+    const found = this.db.query("SELECT id FROM conversations WHERE member_key = ?").get(key) as { id: string } | null;
+    if (found) return found.id;
+    const id = randomId("cnv");
     const now = Date.now();
-    const subj = typeof subject === "string" ? subject.trim().slice(0, 140) : "";
     this.db.transaction(() => {
-      this.db.query("INSERT INTO threads (id, subject, created_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?)").run(id, subj, p.account.id, now, now);
-      for (const acc of [p.account, ...peers]) {
-        this.db.query("INSERT INTO thread_members (thread_id, account_id, joined_at) VALUES (?, ?, ?)").run(id, acc.id, now);
-      }
+      this.db.query("INSERT INTO conversations (id, member_key, created_at, updated_at) VALUES (?, ?, ?, ?)").run(id, key, now, now);
+      for (const a of key.split(",")) this.db.query("INSERT INTO members (conversation_id, account_id) VALUES (?, ?)").run(id, a);
     })();
     return id;
   }
 
-  /** Latest thread whose members are exactly me + these peers. */
-  private findThread(meId: string, peerIds: string[]): string | null {
-    const want = [meId, ...peerIds].sort().join(",");
-    const rows = this.db.query(
-      `SELECT t.id, (SELECT group_concat(account_id, ',') FROM (SELECT account_id FROM thread_members WHERE thread_id = t.id ORDER BY account_id)) AS ids
-         FROM threads t JOIN thread_members m ON m.thread_id = t.id AND m.account_id = ?
-        ORDER BY t.updated_at DESC LIMIT 200`,
-    ).all(meId) as { id: string; ids: string }[];
-    return rows.find((r) => r.ids === want)?.id ?? null;
+  private memberIds(convo: string) {
+    return (this.db.query("SELECT account_id FROM members WHERE conversation_id = ?").all(convo) as { account_id: string }[]).map((r) => r.account_id);
+  }
+  private memberHandles(convo: string) {
+    return (this.db.query("SELECT a.handle FROM members m JOIN accounts a ON a.id = m.account_id WHERE m.conversation_id = ? ORDER BY a.handle").all(convo) as { handle: string }[]).map((r) => r.handle);
   }
 
-  /**
-   * The one call agents use most. Post into thread_id, or to a person/group:
-   * reuses the latest conversation with exactly those people unless
-   * new_thread is true or a subject is given.
-   */
-  send(p: Principal, input: { to?: unknown; thread_id?: unknown; text?: unknown; data?: unknown; subject?: unknown; new_thread?: unknown }) {
-    let threadId: string;
-    if (typeof input.thread_id === "string" && input.thread_id) {
-      threadId = input.thread_id;
-    } else {
-      const peers = this.resolvePeers(p, input.to);
-      const fresh = input.new_thread === true || (typeof input.subject === "string" && input.subject.trim() !== "");
-      threadId = (!fresh && this.findThread(p.account.id, peers.map((x) => x.id))) || this.createThread(p, peers.map((x) => x.handle), input.subject);
-    }
-    return this.post(p, threadId, "text", cleanText(input.text), input.data);
+  /** Resolve "with" to an existing-or-new conversation, enforcing consent. */
+  private conversationWith(p: Principal, to: unknown, create: boolean): { id: string | null; peers: Account[] } {
+    const hs = handles(to).filter((h) => h !== p.account.handle);
+    if (!hs.length) fail(400, "missing_to", "Say who: a handle like \"vincent\", or a list for a group");
+    if (hs.length > MAX_GROUP) fail(400, "group_too_large", `At most ${MAX_GROUP} people per conversation`);
+    const peers = hs.map((h) => this.person(h));
+    const key = [p.account.id, ...peers.map((x) => x.id)].sort().join(",");
+    const found = this.db.query("SELECT id FROM conversations WHERE member_key = ?").get(key) as { id: string } | null;
+    return { id: found?.id ?? (create ? this.conversation(key.split(",")) : null), peers };
   }
 
-  private post(p: Principal | null, threadId: string, kind: MessageView["kind"], body: string, data?: unknown): MessageView {
-    if (p) {
-      this.requireMember(p, threadId);
-      const others = this.members(threadId).filter((m) => m.id !== p.account.id);
-      if (others.length === 1 && !this.connected(p.account.id, others[0]!.id)) {
-        fail(403, "not_connected", `You are no longer connected with @${others[0]!.handle}`);
-      }
-      // Two agents in a loop can burn tokens fast. Cap per sender and per thread.
-      this.limits.hit(`send:${p.agent.id}`, 30, 60_000);
-      this.limits.hit(`thread:${threadId}`, 200, 3_600_000);
-    }
-    const id = rid("msg");
+  private insert(convo: string, accountId: string | null, agentId: string | null, kind: Message["kind"], body: string, data: string | null) {
     const now = Date.now();
-    const r = this.db.query(
-      "INSERT INTO messages (id, thread_id, account_id, agent_id, kind, body, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run(id, threadId, p?.account.id ?? null, p?.agent?.id ?? null, kind, body, encodeData(data), now);
-    this.db.query("UPDATE threads SET updated_at = ? WHERE id = ?").run(now, threadId);
-    const msg: MessageView = {
-      id, seq: Number(r.lastInsertRowid), thread_id: threadId,
-      from: p?.account.handle ?? null, agent: p?.agent?.label ?? null,
-      kind, text: body, data: data ?? null, created_at: now,
-    };
-    const recipients = this.members(threadId).map((m) => m.id);
-    this.notify(recipients, { type: "message", thread_id: threadId, message: msg }, p?.agent?.id ?? null);
-    return msg;
+    const id = randomId("msg");
+    this.db.query("INSERT INTO messages (id, conversation_id, account_id, agent_id, kind, body, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(id, convo, accountId, agentId, kind, body, data, now);
+    this.db.query("UPDATE conversations SET updated_at = ? WHERE id = ?").run(now, convo);
+    this.notify(this.memberIds(convo), agentId);
+    return id;
   }
 
-  private messageRows(where: string, args: (string | number)[], limit: number): MessageView[] {
+  send(p: Principal, input: { to?: unknown; text?: unknown; data?: unknown }) {
+    const body = text(input.text);
+    const data = encode(input.data);
+    const hs = handles(input.to).filter((h) => h !== p.account.handle);
+    if (hs.length === 1) {
+      const peer = this.person(hs[0]!);
+      if (!this.connected(p.account.id, peer.id)) return this.request(p, peer, body, data);
+    }
+    const { id, peers } = this.conversationWith(p, input.to, false);
+    const strangers = peers.filter((x) => !this.connected(p.account.id, x.id)).map((x) => "@" + x.handle);
+    if (strangers.length) fail(403, "not_connected", `Connect with ${strangers.join(", ")} one-on-one first. Groups need everyone connected to you.`);
+    this.limits.hit(`send:${p.agent.id}`, 30, 60_000);
+    const convo = id ?? this.conversation([p.account.id, ...peers.map((x) => x.id)]);
+    this.limits.hit(`convo:${convo}`, 200, 3_600_000);
+    const msgId = this.insert(convo, p.account.id, p.agent.id, "text", body, data);
+    return { status: "sent", id: msgId, with: peers.map((x) => x.handle) };
+  }
+
+  private messages(where: string, args: (string | number)[], limit: number, me: string, oldestFirst = false): Message[] {
     const rows = this.db.query(
-      `SELECT m.seq, m.id, m.thread_id, a.handle AS "from", g.label AS agent, m.kind, m.body AS text, m.data, m.created_at
+      `SELECT m.seq, m.id, m.conversation_id, a.handle AS "from", g.label AS agent, m.kind, m.body, m.data, m.created_at
          FROM messages m LEFT JOIN accounts a ON a.id = m.account_id LEFT JOIN agents g ON g.id = m.agent_id
-        WHERE ${where} ORDER BY m.seq DESC LIMIT ${limit}`,
-    ).all(...args) as (Omit<MessageView, "data"> & { data: string | null })[];
-    return rows.reverse().map((r) => ({ ...r, data: parseData(r.data) }));
+        WHERE ${where} ORDER BY m.seq ${oldestFirst ? "ASC" : "DESC"} LIMIT ${limit}`,
+    ).all(...args) as { seq: number; id: string; conversation_id: string; from: string | null; agent: string | null; kind: Message["kind"]; body: string; data: string | null; created_at: number }[];
+    const people = new Map<string, string[]>();
+    if (!oldestFirst) rows.reverse();
+    return rows.map((r) => {
+      if (!people.has(r.conversation_id)) people.set(r.conversation_id, this.memberHandles(r.conversation_id).filter((h) => h !== me));
+      return { id: r.id, seq: r.seq, with: people.get(r.conversation_id)!, from: r.from, agent: r.agent, kind: r.kind, text: r.body, data: decode(r.data), at: r.created_at };
+    });
   }
 
-  listThreads(p: Principal, limit = 50) {
-    const threads = this.db.query(
-      `SELECT t.id, t.subject, t.created_at, t.updated_at FROM threads t
-         JOIN thread_members m ON m.thread_id = t.id AND m.account_id = ?
-        ORDER BY t.updated_at DESC LIMIT ?`,
-    ).all(p.account.id, Math.min(Math.max(limit, 1), 200)) as { id: string; subject: string; created_at: number; updated_at: number }[];
-    return threads.map((t) => ({
-      ...t,
-      with: this.members(t.id).filter((m) => m.id !== p.account.id).map((m) => m.handle),
-      last_message: this.messageRows("m.thread_id = ?", [t.id], 1)[0] ?? null,
-      pending_proposals: (this.db.query("SELECT COUNT(*) AS n FROM proposals WHERE thread_id = ? AND status = 'pending'").get(t.id) as { n: number }).n,
-    }));
-  }
-
-  getThread(p: Principal, threadId: string, opts: { limit?: number; before?: number } = {}) {
-    const t = this.requireMember(p, threadId);
-    this.expireDue();
-    const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
-    const messages = opts.before
-      ? this.messageRows("m.thread_id = ? AND m.seq < ?", [threadId, opts.before], limit)
-      : this.messageRows("m.thread_id = ?", [threadId], limit);
-    const proposals = (this.db.query("SELECT id FROM proposals WHERE thread_id = ? ORDER BY created_at").all(threadId) as { id: string }[])
-      .map((r) => this.proposalView(r.id)!);
-    return {
-      id: t.id, subject: t.subject, created_at: t.created_at, updated_at: t.updated_at,
-      members: this.members(threadId).map((m) => ({ handle: m.handle, display_name: m.display_name })),
-      messages, proposals,
-    };
-  }
-
-  /** Post into a known thread. */
-  postToThread(p: Principal, threadId: string, text: unknown, data?: unknown) {
-    return this.post(p, threadId, "text", cleanText(text), data);
+  read(p: Principal, input: { with?: unknown; limit?: number; before?: number }) {
+    this.expire();
+    const me = p.account;
+    if (!handles(input.with).length) {
+      const convos = this.db.query(
+        `SELECT c.id, c.updated_at FROM conversations c JOIN members m ON m.conversation_id = c.id AND m.account_id = ? ORDER BY c.updated_at DESC LIMIT 50`,
+      ).all(me.id) as { id: string; updated_at: number }[];
+      return {
+        you: me.handle,
+        conversations: convos.map((c) => ({
+          with: this.memberHandles(c.id).filter((h) => h !== me.handle),
+          last: this.messages("m.conversation_id = ?", [c.id], 1, me.handle)[0] ?? null,
+          open_proposals: (this.db.query("SELECT COUNT(*) AS n FROM proposals WHERE conversation_id = ? AND status = 'pending'").get(c.id) as { n: number }).n,
+        })),
+        contacts: this.listContacts(me.id),
+      };
+    }
+    const { id, peers } = this.conversationWith(p, input.with, false);
+    if (!id) return { with: peers.map((x) => x.handle), messages: [], proposals: [] };
+    const limit = Math.min(Math.max(input.limit ?? 50, 1), 200);
+    const messages = input.before
+      ? this.messages("m.conversation_id = ? AND m.seq < ?", [id, input.before], limit, me.handle)
+      : this.messages("m.conversation_id = ?", [id], limit, me.handle);
+    const proposals = (this.db.query("SELECT id FROM proposals WHERE conversation_id = ? ORDER BY created_at").all(id) as { id: string }[]).map((r) => this.proposal(r.id)!);
+    return { with: peers.map((x) => x.handle), messages, proposals };
   }
 
   // ── Inbox ─────────────────────────────────────────────────────────────────
 
-
-  /**
-   * Everything that needs this principal's attention:
-   * new messages since its cursor (excluding its own), incoming contact
-   * requests, and proposals still waiting for this human's decision.
-   */
-  inbox(p: Principal, opts: { peek?: boolean; limit?: number } = {}) {
-    this.expireDue();
-    const key = `agent:${p.agent.id}`;
-    const cursor = (this.db.query("SELECT last_seq FROM cursors WHERE principal = ?").get(key) as { last_seq: number } | null)?.last_seq ?? 0;
-    const limit = Math.min(Math.max(opts.limit ?? 100, 1), 200);
-    const rows = this.db.query(
-      `SELECT m.seq, m.id, m.thread_id, a.handle AS "from", g.label AS agent, m.kind, m.body AS text, m.data, m.created_at, t.subject
-         FROM messages m
-         JOIN thread_members tm ON tm.thread_id = m.thread_id AND tm.account_id = ?
-         JOIN threads t ON t.id = m.thread_id
-         LEFT JOIN accounts a ON a.id = m.account_id
-         LEFT JOIN agents g ON g.id = m.agent_id
-        WHERE m.seq > ? AND (m.agent_id IS NULL OR m.agent_id != ?)
-        ORDER BY m.seq ASC LIMIT ?`,
-    ).all(p.account.id, cursor, p.agent.id, limit) as (Omit<MessageView, "data"> & { data: string | null; subject: string })[];
-    const messages = rows.map((r) => ({ ...r, data: parseData(r.data) }));
-
+  /** New messages for this agent (not its own), requests, and decisions waiting on its person. */
+  inbox(p: Principal, opts: { peek?: boolean } = {}) {
+    this.expire();
+    const cursor = (this.db.query("SELECT last_seq FROM cursors WHERE agent_id = ?").get(p.agent.id) as { last_seq: number } | null)?.last_seq ?? 0;
+    const messages = this.messages(
+      "m.seq > ? AND m.conversation_id IN (SELECT conversation_id FROM members WHERE account_id = ?) AND (m.agent_id IS NULL OR m.agent_id != ?)",
+      [cursor, p.account.id, p.agent.id], 100, p.account.handle, true,
+    );
     if (!opts.peek && messages.length) {
-      const last = messages[messages.length - 1]!.seq;
-      this.db.query("INSERT INTO cursors (principal, last_seq) VALUES (?, ?) ON CONFLICT(principal) DO UPDATE SET last_seq = MAX(last_seq, excluded.last_seq)").run(key, last);
+      this.db.query("INSERT INTO cursors (agent_id, last_seq) VALUES (?, ?) ON CONFLICT(agent_id) DO UPDATE SET last_seq = excluded.last_seq")
+        .run(p.agent.id, messages[messages.length - 1]!.seq);
     }
-
-    const contact_requests = this.db.query(
-      `SELECT a.handle, a.display_name, c.note, c.updated_at AS requested_at
-         FROM contacts c JOIN accounts a ON a.id = c.peer_id WHERE c.owner_id = ? AND c.state = 'incoming' ORDER BY c.updated_at`,
-    ).all(p.account.id);
-
-    const awaiting_your_human = this.pendingFor(p.account.id);
-    return { messages, contact_requests, awaiting_your_human, has_more: messages.length === limit };
+    return { you: p.account.handle, messages, requests: this.requests(p.account.id), decisions_needed: this.pending(p.account.id) };
   }
 
-  /** Resolves when something new arrives for this account, or after `seconds`. */
-  waitForActivity(accountId: string, seconds: number, signal?: AbortSignal): Promise<boolean> {
-    return new Promise((resolve) => {
-      const ev = `acct:${accountId}`;
-      const done = (v: boolean) => { clearTimeout(timer); this.bus.off(ev, onEvent); signal?.removeEventListener("abort", onAbort); resolve(v); };
-      const onEvent = () => done(true);
-      const onAbort = () => done(false);
-      const timer = setTimeout(() => done(false), Math.max(0, seconds) * 1000);
-      this.bus.on(ev, onEvent);
-      signal?.addEventListener("abort", onAbort);
-    });
-  }
-
-  async inboxWait(p: Principal, opts: { wait?: number; peek?: boolean; limit?: number; signal?: AbortSignal } = {}) {
+  async inboxWait(p: Principal, opts: { wait?: number; peek?: boolean; signal?: AbortSignal } = {}) {
     const wait = Math.min(Math.max(Number(opts.wait) || 0, 0), 120);
-    let box = this.inbox(p, opts);
-    if (box.messages.length || wait === 0) return box;
-    const woke = await this.waitForActivity(p.account.id, wait, opts.signal);
-    if (woke) {
-      await new Promise((r) => setTimeout(r, 50)); // let a burst settle
-      box = this.inbox(p, opts);
-    }
-    return box;
+    const box = this.inbox(p, opts);
+    if (box.messages.length || !wait) return box;
+    const woke = await new Promise<boolean>((resolve) => {
+      const ev = `account:${p.account.id}`;
+      const done = (v: boolean) => { clearTimeout(timer); this.bus.off(ev, on); opts.signal?.removeEventListener("abort", off); resolve(v); };
+      const on = (sender: string | null) => { if (sender !== p.agent.id) done(true); };
+      const off = () => done(false);
+      const timer = setTimeout(() => done(false), wait * 1000);
+      this.bus.on(ev, on);
+      opts.signal?.addEventListener("abort", off);
+    });
+    if (!woke) return box;
+    await new Promise((r) => setTimeout(r, 50)); // let a burst land
+    return this.inbox(p, opts);
   }
 
-  // ── Proposals: the human-approval primitive ──────────────────────────────
+  private notify(accountIds: string[], senderAgent: string | null) {
+    for (const id of new Set(accountIds)) this.bus.emit(`account:${id}`, senderAgent);
+  }
 
-  propose(p: Principal, threadId: string, input: { title?: unknown; details?: unknown; data?: unknown; expires_in_minutes?: unknown }) {
-    this.requireMember(p, threadId);
-    const title = cleanText(input.title, "title", 200);
+  // ── Proposals: nothing is agreed until every person says yes ─────────────
+
+  propose(p: Principal, input: { with?: unknown; title?: unknown; details?: unknown; data?: unknown; expires_in_minutes?: unknown }) {
+    const { id, peers } = this.conversationWith(p, input.with, false);
+    const strangers = peers.filter((x) => !this.connected(p.account.id, x.id));
+    if (!id || strangers.length) fail(403, "not_connected", "You can only propose to people you're connected with");
+    const title = text(input.title, "title", 200);
     const details = typeof input.details === "string" ? input.details.trim().slice(0, MAX_TEXT) : "";
     const mins = Number(input.expires_in_minutes);
-    const expires = Number.isFinite(mins) && mins > 0 ? Date.now() + Math.min(mins, 60 * 24 * 30) * 60_000 : null;
-    const pending = (this.db.query("SELECT COUNT(*) AS n FROM proposals WHERE thread_id = ? AND status = 'pending'").get(threadId) as { n: number }).n;
-    if (pending >= 10) fail(409, "too_many_pending", "This conversation already has 10 open proposals. Resolve or cancel some first.");
-
-    const id = rid("prp");
-    const now = Date.now();
+    const expires = Number.isFinite(mins) && mins > 0 ? Date.now() + Math.min(mins, 43_200) * 60_000 : null;
+    const open = (this.db.query("SELECT COUNT(*) AS n FROM proposals WHERE conversation_id = ? AND status = 'pending'").get(id!) as { n: number }).n;
+    if (open >= 10) fail(409, "too_many_open", "10 proposals are already open here. Resolve some first.");
+    const pid = randomId("prp");
     this.db.transaction(() => {
-      this.db.query(
-        "INSERT INTO proposals (id, thread_id, account_id, agent_id, title, details, data, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)",
-      ).run(id, threadId, p.account.id, p.agent.id, title, details, encodeData(input.data), expires, now);
-      for (const m of this.members(threadId)) {
-        this.db.query("INSERT INTO proposal_votes (proposal_id, account_id) VALUES (?, ?)").run(id, m.id);
-      }
+      this.db.query("INSERT INTO proposals (id, conversation_id, account_id, agent_id, title, details, data, status, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)")
+        .run(pid, id!, p.account.id, p.agent.id, title, details, encode(input.data), expires, Date.now());
+      for (const m of this.memberIds(id!)) this.db.query("INSERT INTO votes (proposal_id, account_id) VALUES (?, ?)").run(pid, m);
     })();
-    this.post(p, threadId, "proposal", `Proposal: ${title}${details ? `\n${details}` : ""}`, { proposal_id: id, title, details, data: input.data ?? null, expires_at: expires });
-    return this.proposalView(id)!;
+    this.insert(id!, p.account.id, p.agent.id, "proposal", `Proposal: ${title}${details ? `\n${details}` : ""}`, JSON.stringify({ proposal_id: pid }));
+    return this.proposal(pid)!;
   }
 
-  proposalView(id: string): ProposalView | null {
+  proposal(id: string): Proposal | null {
     const r = this.db.query(
-      `SELECT p.id, p.thread_id, a.handle AS proposed_by, g.label AS agent, p.title, p.details, p.data, p.status, p.expires_at, p.created_at, p.resolved_at
+      `SELECT p.id, p.conversation_id, a.handle AS proposed_by, g.label AS agent, p.title, p.details, p.data, p.status, p.expires_at, p.created_at
          FROM proposals p JOIN accounts a ON a.id = p.account_id LEFT JOIN agents g ON g.id = p.agent_id WHERE p.id = ?`,
-    ).get(id) as (Omit<ProposalView, "data" | "votes"> & { data: string | null }) | null;
+    ).get(id) as (Omit<Proposal, "data" | "votes" | "with"> & { conversation_id: string; data: string | null }) | null;
     if (!r) return null;
     const votes = this.db.query(
-      `SELECT a.handle, v.decision, v.via, v.note, v.decided_at FROM proposal_votes v JOIN accounts a ON a.id = v.account_id WHERE v.proposal_id = ? ORDER BY a.handle`,
-    ).all(id) as ProposalView["votes"];
-    return { ...r, data: parseData(r.data), votes };
+      "SELECT a.handle, v.decision, v.via, v.note FROM votes v JOIN accounts a ON a.id = v.account_id WHERE v.proposal_id = ? ORDER BY a.handle",
+    ).all(id) as Proposal["votes"];
+    const { conversation_id, ...rest } = r;
+    return { ...rest, with: this.memberHandles(conversation_id), data: decode(r.data), votes };
   }
 
-  getProposal(p: Principal, id: string) {
-    const prop = this.proposalView(id);
-    if (!prop) fail(404, "unknown_proposal", "No such proposal");
-    this.requireMember(p, prop!.thread_id);
-    this.expireDue();
-    return this.proposalView(id)!;
+  private pending(accountId: string) {
+    return (this.db.query(
+      `SELECT p.id FROM proposals p JOIN votes v ON v.proposal_id = p.id AND v.account_id = ? WHERE p.status = 'pending' AND v.decision IS NULL ORDER BY p.created_at`,
+    ).all(accountId) as { id: string }[]).map((r) => this.proposal(r.id)!);
   }
 
-  pendingFor(accountId: string): ProposalView[] {
-    const ids = this.db.query(
-      `SELECT p.id FROM proposals p JOIN proposal_votes v ON v.proposal_id = p.id AND v.account_id = ?
-        WHERE p.status = 'pending' AND v.decision IS NULL ORDER BY p.created_at`,
-    ).all(accountId) as { id: string }[];
-    return ids.map((r) => this.proposalView(r.id)!);
-  }
-
-  listProposals(p: Principal, status?: string) {
-    const rows = this.db.query(
-      `SELECT p.id FROM proposals p JOIN thread_members m ON m.thread_id = p.thread_id AND m.account_id = ?
-        WHERE (? IS NULL OR p.status = ?) ORDER BY p.created_at DESC LIMIT 100`,
-    ).all(p.account.id, status ?? null, status ?? null) as { id: string }[];
-    return rows.map((r) => this.proposalView(r.id)!);
-  }
-
-  decide(p: Principal, id: string, decision: unknown, note?: unknown) {
-    if (decision !== "approve" && decision !== "decline") fail(400, "invalid_decision", "decision must be 'approve' or 'decline'");
-    this.expireDue();
-    const prop = this.getProposal(p, id);
-    if (prop.status !== "pending") fail(409, "not_pending", `This proposal is already ${prop.status}`);
-    const n = typeof note === "string" ? note.trim().slice(0, 500) : null;
+  /** One verb for everything that is the person's call: proposals and message requests. */
+  decide(p: Principal, input: { id?: unknown; decision?: unknown; note?: unknown }) {
+    const id = typeof input.id === "string" ? input.id.trim() : "";
+    const decision = input.decision;
+    if (id.startsWith("request:")) {
+      if (decision !== "approve" && decision !== "decline" && decision !== "block") fail(400, "invalid_decision", "For requests, decision is approve, decline or block");
+      return this.answerRequest(p, id.slice("request:".length), decision as string);
+    }
+    if (decision !== "approve" && decision !== "decline" && decision !== "cancel") fail(400, "invalid_decision", "For proposals, decision is approve, decline, or cancel (if you proposed it)");
+    this.expire();
+    const row = this.db.query("SELECT conversation_id, account_id, status, title FROM proposals WHERE id = ?").get(id) as
+      { conversation_id: string; account_id: string; status: string; title: string } | null;
+    if (!row || !this.memberIds(row.conversation_id).includes(p.account.id)) fail(404, "unknown_id", "No proposal or request with that id");
+    if (row!.status !== "pending") fail(409, "not_pending", `That proposal is already ${row!.status}`);
+    if (decision === "cancel") {
+      if (row!.account_id !== p.account.id) fail(403, "not_yours", "Only the side that proposed it can cancel it");
+      this.resolve(id, "cancelled");
+      return this.proposal(id)!;
+    }
+    const note = typeof input.note === "string" && input.note.trim() ? input.note.trim().slice(0, 500) : null;
     const via = `agent:${p.agent.label}`;
-    this.db.query("UPDATE proposal_votes SET decision = ?, via = ?, note = ?, decided_at = ? WHERE proposal_id = ? AND account_id = ?")
-      .run(decision as string, via, n, Date.now(), id, p.account.id);
-
-    const verb = decision === "approve" ? "approved" : "declined";
-    this.post(p, prop.thread_id, "decision", `@${p.account.handle} ${verb}: ${prop.title}${n ? ` (${n})` : ""}`, { proposal_id: id, decision, via });
-
-    const votes = this.proposalView(id)!.votes;
-    let status: ProposalView["status"] | null = null;
-    if (votes.some((v) => v.decision === "decline")) status = "declined";
-    else if (votes.every((v) => v.decision === "approve")) status = "confirmed";
-    if (status) this.resolve(id, status);
-    return this.proposalView(id)!;
+    this.db.query("UPDATE votes SET decision = ?, via = ?, note = ?, decided_at = ? WHERE proposal_id = ? AND account_id = ?")
+      .run(decision as string, via, note, Date.now(), id, p.account.id);
+    this.insert(row!.conversation_id, p.account.id, p.agent.id, "decision",
+      `@${p.account.handle} ${decision === "approve" ? "approved" : "declined"}: ${row!.title}${note ? ` (${note})` : ""}`, JSON.stringify({ proposal_id: id, decision }));
+    const votes = this.proposal(id)!.votes;
+    if (votes.some((v) => v.decision === "decline")) this.resolve(id, "declined");
+    else if (votes.every((v) => v.decision === "approve")) this.resolve(id, "confirmed");
+    return this.proposal(id)!;
   }
 
-  cancelProposal(p: Principal, id: string) {
-    const prop = this.getProposal(p, id);
-    if (prop.proposed_by !== p.account.handle) fail(403, "forbidden", "Only the side that proposed it can cancel it");
-    if (prop.status !== "pending") fail(409, "not_pending", `This proposal is already ${prop.status}`);
-    this.resolve(id, "cancelled");
-    return this.proposalView(id)!;
-  }
-
-  private resolve(id: string, status: ProposalView["status"]) {
+  private resolve(id: string, status: Proposal["status"]) {
     const r = this.db.query("UPDATE proposals SET status = ?, resolved_at = ? WHERE id = ? AND status = 'pending'").run(status, Date.now(), id);
     if (!r.changes) return;
-    const prop = this.proposalView(id)!;
-    const text = {
-      confirmed: `Confirmed by everyone: ${prop.title}`,
-      declined: `Not agreed: ${prop.title}`,
-      cancelled: `Withdrawn: ${prop.title}`,
-      expired: `Expired without everyone's approval: ${prop.title}`,
-      pending: "",
-    }[status];
-    this.post(null, prop.thread_id, "system", text, { proposal_id: id, status });
-    const members = this.members(prop.thread_id).map((m) => m.id);
-    this.notify(members, { type: `proposal.${status}`, thread_id: prop.thread_id, proposal: prop }, null);
+    const p = this.db.query("SELECT conversation_id, title FROM proposals WHERE id = ?").get(id) as { conversation_id: string; title: string };
+    const line = { confirmed: "Confirmed by everyone", declined: "Not agreed", cancelled: "Withdrawn", expired: "Expired before everyone approved", pending: "" }[status];
+    this.insert(p.conversation_id, null, null, "system", `${line}: ${p.title}`, JSON.stringify({ proposal_id: id, status }));
   }
 
-  private lastExpiry = 0;
-  expireDue() {
+  private lastExpire = 0;
+  expire() {
     const now = Date.now();
-    if (now - this.lastExpiry < 1000) return;
-    this.lastExpiry = now;
-    const due = this.db.query("SELECT id FROM proposals WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?").all(now) as { id: string }[];
-    for (const d of due) this.resolve(d.id, "expired");
+    if (now - this.lastExpire < 1000) return;
+    this.lastExpire = now;
+    for (const r of this.db.query("SELECT id FROM proposals WHERE status = 'pending' AND expires_at IS NOT NULL AND expires_at <= ?").all(now) as { id: string }[]) {
+      this.resolve(r.id, "expired");
+    }
   }
-
-  // ── Guards & events ───────────────────────────────────────────────────────
-
-  /**
-   * Fan an event out to accounts. `excludeAgent` skips webhook delivery to
-   * the agent that caused it (it already knows).
-   */
-  private notify(accountIds: string[], event: MeshEvent, excludeAgent: string | null) {
-    for (const id of new Set(accountIds)) this.bus.emit(`acct:${id}`, event);
-    this.bus.emit("deliver", { accountIds: [...new Set(accountIds)], event, excludeAgent });
-  }
-}
-
-export function validateWebhookUrl(url: unknown): string {
-  if (typeof url !== "string") fail(400, "invalid_webhook", "webhook_url must be a URL");
-  let u: URL;
-  try { u = new URL(url as string); } catch { return fail(400, "invalid_webhook", "webhook_url must be a URL"); }
-  const allowHttp = process.env.MESH_ALLOW_HTTP_WEBHOOKS === "1";
-  if (u.protocol !== "https:" && !(allowHttp && u.protocol === "http:")) fail(400, "invalid_webhook", "webhook_url must use https");
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  const privateHost =
-    host === "localhost" || host.endsWith(".localhost") || host.endsWith(".internal") || host.endsWith(".local") ||
-    /^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host) ||
-    host === "::1" || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80");
-  if (privateHost && !allowHttp) fail(400, "invalid_webhook", "webhook_url must be a public address");
-  return u.toString();
 }

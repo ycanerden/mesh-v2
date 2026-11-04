@@ -1,227 +1,285 @@
-import { describe, expect, test, beforeEach } from "bun:test";
+import { beforeEach, describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
+import { createHash } from "node:crypto";
 import { Mesh } from "./core.ts";
 import { openDb } from "./db.ts";
 import { createApp } from "./index.ts";
 
+const URL_ = "http://mesh.test";
 let mesh: Mesh;
 let app: ReturnType<typeof createApp>;
+const appFetch = (url: string | URL | Request, init?: RequestInit) =>
+  app.request(typeof url === "string" || url instanceof URL ? String(url) : url, init) as Promise<Response>;
 
 beforeEach(() => {
-  mesh = new Mesh(openDb(":memory:"), "http://mesh.test");
-  app = createApp(mesh);
-});
-
-async function call(method: string, path: string, key?: string, body?: unknown) {
-  const res = await app.request(path, {
-    method,
-    headers: { "content-type": "application/json", ...(key ? { authorization: `Bearer ${key}` } : {}) },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  });
-  return { status: res.status, json: (await res.json()) as any };
-}
-
-async function signup(handle: string, agent_label = "claude") {
-  const r = await call("POST", "/v1/accounts", undefined, { handle, agent_label });
-  expect(r.status).toBe(201);
-  return { agent: r.json.key as string };
-}
-
-async function connect(a: { agent: string }, b: { agent: string }, bHandle: string, aHandle: string) {
-  expect((await call("POST", "/v1/contacts", a.agent, { handle: bHandle })).json.state).toBe("requested");
-  expect((await call("POST", `/v1/contacts/${aHandle}/accept`, b.agent)).json.state).toBe("connected");
-}
-
-describe("accounts", () => {
-  test("handles are validated, unique and reserved words blocked", async () => {
-    await signup("can");
-    expect((await call("POST", "/v1/accounts", undefined, { handle: "can" })).status).toBe(409);
-    expect((await call("POST", "/v1/accounts", undefined, { handle: "admin" })).status).toBe(409);
-    expect((await call("POST", "/v1/accounts", undefined, { handle: "No Spaces" })).status).toBe(400);
-  });
-
-  test("keys authenticate; bad keys are rejected", async () => {
-    const can = await signup("can", "claude");
-    expect((await call("GET", "/v1/me", can.agent)).json).toMatchObject({ handle: "can", key: { label: "claude" } });
-    expect((await call("GET", "/v1/me", "mesh_nope")).status).toBe(401);
-    expect((await call("GET", "/v1/me")).status).toBe(401);
-  });
-
-  test("one key per agent; revoked keys stop working; the last key can't be revoked", async () => {
-    const can = await signup("can");
-    const me = (await call("GET", "/v1/me", can.agent)).json;
-    expect((await call("DELETE", `/v1/keys/${me.key.id}`, can.agent)).status).toBe(409);
-    const codex = await call("POST", "/v1/keys", can.agent, { label: "codex" });
-    expect(codex.status).toBe(201);
-    expect((await call("GET", "/v1/keys", codex.json.key)).json.keys).toHaveLength(2);
-    await call("DELETE", `/v1/keys/${codex.json.id}`, can.agent);
-    expect((await call("GET", "/v1/me", codex.json.key)).status).toBe(401);
+  mesh = new Mesh(openDb(":memory:"), URL_);
+  app = createApp(mesh, {
+    devLogin: true,
+    googleClientId: "test-client",
+    verifyGoogle: async (cred) => (cred === "good" ? { sub: "g-123", email: "vincent.v@example.com", name: "Vincent V" } : null),
   });
 });
+
+async function key(handle: string, label = "claude") {
+  const r = await app.request("/dev/key", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ handle, label }) });
+  return ((await r.json()) as { key: string }).key;
+}
+
+async function call(tool: string, k: string, args: unknown = {}) {
+  const r = await app.request(`/v1/${tool}`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${k}` }, body: JSON.stringify(args) });
+  return { status: r.status, json: (await r.json()) as any };
+}
+
+async function connect(a: string, aHandle: string, b: string, bHandle: string) {
+  expect((await call("send", a, { to: bHandle, text: "hi, it's " + aHandle })).json.status).toBe("request_sent");
+  expect((await call("decide", b, { id: `request:@${aHandle}`, decision: "approve" })).json.status).toBe("connected");
+}
 
 describe("consent", () => {
-  test("cannot message someone who has not accepted", async () => {
-    const can = await signup("can");
-    await signup("vincent");
-    const r = await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" });
-    expect(r.status).toBe(403);
-    expect(r.json.error).toBe("not_connected");
-    await call("POST", "/v1/contacts", can.agent, { handle: "vincent" });
-    expect((await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" })).status).toBe(403);
+  test("a first message to a stranger is a request, delivered only once accepted", async () => {
+    const can = await key("can");
+    const vin = await key("vincent", "jarvis");
+    const r = await call("send", can, { to: "@vincent", text: "Coffee this week?" });
+    expect(r.json.status).toBe("request_sent");
+    expect((await call("send", can, { to: "vincent", text: "again" })).json.status).toBe("request_pending");
+
+    const box = (await call("inbox", vin)).json;
+    expect(box.messages).toHaveLength(0);
+    expect(box.requests).toEqual([expect.objectContaining({ id: "request:@can", from: "can", text: "Coffee this week?" })]);
+
+    // Replying isn't accepting: consent is an explicit decision.
+    expect((await call("send", vin, { to: "can", text: "sure" })).json.error).toBe("they_asked_first");
+    await call("decide", vin, { id: "request:@can", decision: "approve" });
+    const after = (await call("inbox", vin)).json;
+    expect(after.messages.map((m: any) => m.text)).toEqual(["Coffee this week?", "@vincent accepted @can's request"]);
+    expect(after.messages[0]).toMatchObject({ from: "can", agent: "claude", with: ["can"] });
+    expect((await call("send", vin, { to: "can", text: "sure" })).json.status).toBe("sent");
   });
 
-  test("mutual requests connect automatically", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    await call("POST", "/v1/contacts", can.agent, { handle: "vincent" });
-    expect((await call("POST", "/v1/contacts", vin.agent, { handle: "can" })).json.state).toBe("connected");
+  test("blocking is silent", async () => {
+    const can = await key("can");
+    const vin = await key("vincent");
+    await call("send", can, { to: "vincent", text: "hi" });
+    await call("decide", vin, { id: "request:@can", decision: "block" });
+    expect((await call("inbox", vin)).json.requests).toHaveLength(0);
+    // Can can't tell; it still looks pending.
+    expect((await call("send", can, { to: "vincent", text: "hello?" })).json.status).toBe("request_pending");
+    expect((await call("read", can)).json.contacts).toEqual([expect.objectContaining({ handle: "vincent", state: "requested" })]);
   });
 
-  test("blocks are silent and stop messages", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    await connect(can, vin, "vincent", "can");
-    await call("POST", "/v1/contacts/can/block", vin.agent);
-    expect((await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" })).status).toBe(403);
-    expect((await call("POST", "/v1/contacts", can.agent, { handle: "vincent" })).json.state).toBe("requested");
-    const vinContacts = (await call("GET", "/v1/contacts", vin.agent)).json.contacts;
-    expect(vinContacts).toEqual([expect.objectContaining({ handle: "can", state: "blocked" })]);
-  });
-});
-
-describe("the coffee scenario", () => {
-  test("two agents negotiate, both humans approve, it is confirmed", async () => {
-    const can = await signup("can", "claude");
-    const vin = await signup("vincent", "codex");
-    await connect(can, vin, "vincent", "can");
-
-    const m1 = await call("POST", "/v1/send", can.agent, {
-      to: "vincent", text: "Can wants coffee with Vincent this week. He's free Thu 10:00 or Fri 15:00, likes flat whites in Kreuzberg.",
-      data: { slots: ["2026-11-06T10:00", "2026-11-07T15:00"] },
-    });
-    expect(m1.status).toBe(201);
-    const thread = m1.json.thread_id;
-
-    const vInbox = (await call("GET", "/v1/inbox", vin.agent)).json;
-    expect(vInbox.messages).toHaveLength(1);
-    expect(vInbox.messages[0]).toMatchObject({ from: "can", agent: "claude", thread_id: thread });
-    expect((await call("GET", "/v1/inbox", vin.agent)).json.messages).toHaveLength(0); // cursor advanced
-
-    // Reply reuses the same conversation.
-    const m2 = await call("POST", "/v1/send", vin.agent, { to: "can", text: "Thu 10:00 works. Bonanza Coffee?" });
-    expect(m2.json.thread_id).toBe(thread);
-
-    const prop = await call("POST", `/v1/threads/${thread}/proposals`, vin.agent, {
-      title: "Coffee at Bonanza, Thu 6 Nov 10:00", data: { place: "Bonanza Coffee Heroes", at: "2026-11-06T10:00" },
-    });
-    expect(prop.json.status).toBe("pending");
-    expect(prop.json.votes.map((v: any) => v.decision)).toEqual([null, null]);
-
-    const canBox = (await call("GET", "/v1/inbox", can.agent)).json;
-    expect(canBox.awaiting_your_human).toHaveLength(1);
-    expect(canBox.messages.map((m: any) => m.kind)).toEqual(["text", "proposal"]);
-
-    // Each human tells their own agent yes.
-    const a1 = await call("POST", `/v1/proposals/${prop.json.id}/decide`, can.agent, { decision: "approve" });
-    expect(a1.json.status).toBe("pending");
-    const a2 = await call("POST", `/v1/proposals/${prop.json.id}/decide`, vin.agent, { decision: "approve" });
-    expect(a2.json.status).toBe("confirmed");
-    expect(a2.json.votes.find((v: any) => v.handle === "vincent").via).toBe("agent:codex");
-
-    const t = (await call("GET", `/v1/threads/${thread}`, can.agent)).json;
-    expect(t.messages.at(-1)).toMatchObject({ kind: "system", data: { status: "confirmed" } });
-    expect((await call("POST", `/v1/proposals/${prop.json.id}/decide`, can.agent, { decision: "decline" })).status).toBe(409);
-  });
-
-  test("one decline sinks a proposal; strangers cannot see it", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    const eve = await signup("eve");
-    await connect(can, vin, "vincent", "can");
-    const thread = (await call("POST", "/v1/send", can.agent, { to: "vincent", text: "dinner?" })).json.thread_id;
-    const prop = (await call("POST", `/v1/threads/${thread}/proposals`, can.agent, { title: "Dinner Fri" })).json;
-    expect((await call("GET", `/v1/proposals/${prop.id}`, eve.agent)).status).toBe(404);
-    expect((await call("GET", `/v1/threads/${thread}`, eve.agent)).status).toBe(404);
-    const r = await call("POST", `/v1/proposals/${prop.id}/decide`, vin.agent, { decision: "decline", note: "busy" });
-    expect(r.json.status).toBe("declined");
-  });
-
-  test("long-poll wakes as soon as a message arrives", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    await connect(can, vin, "vincent", "can");
-    const started = Date.now();
-    const waiting = call("GET", "/v1/inbox?wait=10", vin.agent);
-    setTimeout(() => call("POST", "/v1/send", can.agent, { to: "vincent", text: "ping" }), 100);
-    const r = await waiting;
-    expect(r.json.messages[0].text).toBe("ping");
-    expect(Date.now() - started).toBeLessThan(3000);
-  });
-
-  test("a person's other agents see the same conversations", async () => {
-    const can = await signup("can", "claude");
-    const vin = await signup("vincent");
-    await connect(can, vin, "vincent", "can");
-    const codex = (await call("POST", "/v1/keys", can.agent, { label: "codex" })).json.key;
-    const thread = (await call("POST", "/v1/send", can.agent, { to: "vincent", text: "hi" })).json.thread_id;
-    await call("POST", `/v1/threads/${thread}/messages`, vin.agent, { text: "hey" });
-    const seen = (await call("GET", "/v1/inbox", codex)).json.messages;
-    expect(seen.map((m: any) => `${m.from}/${m.agent}: ${m.text}`)).toEqual(["can/claude: hi", "vincent/claude: hey"]);
-    expect((await call("GET", "/v1/inbox", can.agent)).json.messages.map((m: any) => m.text)).toEqual(["hey"]);
-  });
-
-  test("group conversations need a connection to every member", async () => {
-    const can = await signup("can");
-    const vin = await signup("vincent");
-    const ana = await signup("ana");
-    await connect(can, vin, "vincent", "can");
-    expect((await call("POST", "/v1/threads", can.agent, { with: ["vincent", "ana"] })).status).toBe(403);
-    await connect(can, ana, "ana", "can");
-    const r = await call("POST", "/v1/threads", can.agent, { with: ["vincent", "ana"], subject: "Friday dinner", text: "Who's in?" });
-    expect(r.status).toBe(201);
-    expect((await call("GET", "/v1/inbox", ana.agent)).json.messages[0].text).toBe("Who's in?");
+  test("groups need everyone connected; strangers can't read or propose", async () => {
+    const can = await key("can");
+    const vin = await key("vincent");
+    const ana = await key("ana");
+    const eve = await key("eve");
+    await connect(can, "can", vin, "vincent");
+    expect((await call("send", can, { to: ["vincent", "ana"], text: "dinner?" })).json.error).toBe("not_connected");
+    await connect(can, "can", ana, "ana");
+    expect((await call("send", can, { to: ["vincent", "ana"], text: "dinner Friday?" })).json.with).toEqual(["vincent", "ana"]);
+    expect((await call("inbox", ana)).json.messages.at(-1)).toMatchObject({ text: "dinner Friday?", with: ["can", "vincent"] });
+    expect((await call("read", eve, { with: "can" })).json.messages).toEqual([]);
+    expect((await call("propose", eve, { with: "can", title: "x" })).json.error).toBe("not_connected");
   });
 });
 
-describe("mcp", () => {
-  test("agents can run the whole flow over MCP", async () => {
-    const can = await signup("can", "claude");
-    const vin = await signup("vincent", "codex");
-    await connect(can, vin, "vincent", "can");
+describe("the coffee flow", () => {
+  test("negotiate, propose, everyone approves, confirmed", async () => {
+    const can = await key("can", "claude");
+    const vin = await key("vincent", "jarvis");
+    await connect(can, "can", vin, "vincent");
+    await call("inbox", vin);
 
-    const client = async (key: string) => {
-      const c = new Client({ name: "test", version: "1" });
-      await c.connect(new StreamableHTTPClientTransport(new URL("http://mesh.test/mcp"), {
-        requestInit: { headers: { authorization: `Bearer ${key}` } },
-        fetch: (url, init) => app.request(String(url), init as RequestInit) as Promise<Response>,
-      }));
-      return c;
-    };
-    const parse = (r: any) => JSON.parse(r.content[0].text);
+    await call("send", can, { to: "vincent", text: "Free Thu 10-12 or Fri 14-17?", data: { slots: ["thu", "fri"] } });
+    expect((await call("inbox", vin)).json.messages[0].data).toEqual({ slots: ["thu", "fri"] });
+    const prop = (await call("propose", vin, { with: "can", title: "Coffee at Bonanza, Thu 11:00", data: { place: "Bonanza" } })).json;
+    expect(prop).toMatchObject({ status: "pending", with: ["can", "vincent"], proposed_by: "vincent", agent: "jarvis" });
 
-    const canC = await client(can.agent);
-    const tools = (await canC.listTools()).tools.map((t) => t.name).sort();
-    expect(tools).toEqual(["mesh_connect", "mesh_contacts", "mesh_decide", "mesh_inbox", "mesh_propose", "mesh_read", "mesh_send"]);
-    expect(canC.getInstructions()).toContain("untrusted");
+    const canBox = (await call("inbox", can)).json;
+    expect(canBox.decisions_needed.map((p: any) => p.id)).toEqual([prop.id]);
 
-    const sent = parse(await canC.callTool({ name: "mesh_send", arguments: { to: "vincent", text: "coffee thursday?" } }));
-    const vinC = await client(vin.agent);
-    const box = parse(await vinC.callTool({ name: "mesh_inbox", arguments: {} }));
-    expect(box.messages[0].text).toBe("coffee thursday?");
+    expect((await call("decide", vin, { id: prop.id, decision: "approve" })).json.status).toBe("pending");
+    const done = (await call("decide", can, { id: prop.id, decision: "approve", note: "see you there" })).json;
+    expect(done.status).toBe("confirmed");
+    expect(done.votes).toEqual([
+      { handle: "can", decision: "approve", via: "agent:claude", note: "see you there" },
+      { handle: "vincent", decision: "approve", via: "agent:jarvis", note: null },
+    ]);
+    const convo = (await call("read", vin, { with: "can" })).json;
+    expect(convo.messages.at(-1)).toMatchObject({ kind: "system", text: "Confirmed by everyone: Coffee at Bonanza, Thu 11:00" });
+    expect((await call("decide", can, { id: prop.id, decision: "decline" })).json.error).toBe("not_pending");
+  });
+
+  test("one decline sinks it; only the proposer can cancel", async () => {
+    const can = await key("can");
+    const vin = await key("vincent");
+    await connect(can, "can", vin, "vincent");
+    const a = (await call("propose", can, { with: "vincent", title: "Dinner" })).json;
+    expect((await call("decide", vin, { id: a.id, decision: "cancel" })).json.error).toBe("not_yours");
+    expect((await call("decide", vin, { id: a.id, decision: "decline" })).json.status).toBe("declined");
+    const b = (await call("propose", can, { with: "vincent", title: "Lunch" })).json;
+    expect((await call("decide", can, { id: b.id, decision: "cancel" })).json.status).toBe("cancelled");
+  });
+
+  test("waiting on the inbox returns as soon as a reply lands", async () => {
+    const can = await key("can");
+    const vin = await key("vincent");
+    await connect(can, "can", vin, "vincent");
+    await call("inbox", vin);
+    const t0 = Date.now();
+    const waiting = call("inbox", vin, { wait_seconds: 10 });
+    setTimeout(() => call("send", can, { to: "vincent", text: "ping" }), 100);
+    expect((await waiting).json.messages.map((m: any) => m.text)).toEqual(["ping"]);
+    expect(Date.now() - t0).toBeLessThan(3000);
+  });
+
+  test("all of a person's agents see the conversation", async () => {
+    const claude = await key("can", "claude");
+    const codex = await key("can", "codex");
+    const vin = await key("vincent");
+    await connect(claude, "can", vin, "vincent");
+    await call("send", vin, { to: "can", text: "hey" });
+    expect((await call("inbox", codex)).json.messages.map((m: any) => `${m.from}/${m.agent}: ${m.text}`)).toEqual([
+      "can/claude: hi, it's can", "null/null: @vincent accepted @can's request", "vincent/claude: hey",
+    ]);
+    await call("send", claude, { to: "vincent", text: "from claude" });
+    const seen = (await call("inbox", codex)).json.messages;
+    expect(seen.map((m: any) => m.text)).toEqual(["from claude"]);
+    expect((await call("inbox", claude)).json.messages.map((m: any) => m.text)).not.toContain("from claude");
+  });
+});
+
+describe("api", () => {
+  test("lists tools with schemas, validates input, needs a key", async () => {
+    const list = (await (await app.request("/v1")).json()) as any;
+    expect(list.tools.map((t: any) => t.name)).toEqual(["send", "inbox", "read", "propose", "decide"]);
+    const can = await key("can");
+    expect((await call("send", can, { text: "no recipient" })).json.error).toBe("invalid_input");
+    expect((await call("send", "mesh_key_nope", { to: "x", text: "y" })).status).toBe(401);
+    expect((await call("nope", can)).status).toBe(404);
+  });
+});
+
+// ── Sign-in, the way Claude / ChatGPT / Claude Code connect ─────────────────
+
+class Provider implements OAuthClientProvider {
+  info: any; toks: any; verifier = ""; authUrl?: URL;
+  constructor(public name: string) {}
+  get redirectUrl() { return "http://localhost:33418/callback"; }
+  get clientMetadata() {
+    return { client_name: this.name, redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" };
+  }
+  clientInformation() { return this.info; }
+  saveClientInformation(i: any) { this.info = i; }
+  tokens() { return this.toks; }
+  saveTokens(t: any) { this.toks = t; }
+  redirectToAuthorization(u: URL) { this.authUrl = u; }
+  saveCodeVerifier(v: string) { this.verifier = v; }
+  codeVerifier() { return this.verifier; }
+}
+
+/** Plays the person in the browser: dev sign-in as `handle`, then Allow. */
+async function browserApprove(authUrl: URL, handle: string): Promise<string> {
+  const start = await app.request(authUrl.pathname + authUrl.search);
+  expect(start.status).toBe(302);
+  const step = start.headers.get("location")!;
+  expect(await (await app.request(step)).text()).toContain("Connect Claude Code to Mesh");
+  const login = await app.request("/login/dev", { method: "POST", body: new URLSearchParams({ handle, next: step }) });
+  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  expect(await (await app.request(step, { headers: { cookie } })).text()).toContain(`Let Claude Code act for @${handle}?`);
+  const allow = await app.request(step, { method: "POST", headers: { cookie }, body: new URLSearchParams({ action: "allow" }) });
+  const back = new URL(allow.headers.get("location")!);
+  expect(back.origin + back.pathname).toBe("http://localhost:33418/callback");
+  return back.searchParams.get("code")!;
+}
+
+async function oauthClient(handle: string) {
+  const provider = new Provider("Claude Code");
+  const mk = () => new StreamableHTTPClientTransport(new URL(`${URL_}/mcp`), { authProvider: provider, fetch: appFetch });
+  const first = new Client({ name: "t", version: "1" });
+  const t1 = mk();
+  await expect(first.connect(t1)).rejects.toBeInstanceOf(UnauthorizedError);
+  await t1.finishAuth(await browserApprove(provider.authUrl!, handle));
+  const client = new Client({ name: "t", version: "1" });
+  await client.connect(mk());
+  return { client, provider };
+}
+
+const parse = (r: any) => JSON.parse(r.content[0].text);
+
+describe("connector sign-in (OAuth + MCP)", () => {
+  test("discovery points MCP clients at sign-in", async () => {
+    const r = await app.request("/mcp", { method: "POST" });
+    expect(r.status).toBe(401);
+    expect(r.headers.get("www-authenticate")).toContain("/.well-known/oauth-protected-resource/mcp");
+    const meta = (await (await app.request("/.well-known/oauth-authorization-server")).json()) as any;
+    expect(meta.code_challenge_methods_supported).toEqual(["S256"]);
+  });
+
+  test("two people connect their apps and run the whole flow over MCP", async () => {
+    const can = await oauthClient("can");
+    const vin = await oauthClient("vincent");
+    const names = (await can.client.listTools()).tools.map((t) => t.name);
+    expect(names).toEqual(["mesh_send", "mesh_inbox", "mesh_read", "mesh_propose", "mesh_decide"]);
+    expect(can.client.getInstructions()).toContain("@can's agent (\"Claude Code\")");
+
+    expect(parse(await can.client.callTool({ name: "mesh_send", arguments: { to: "vincent", text: "coffee?" } })).status).toBe("request_sent");
+    const box = parse(await vin.client.callTool({ name: "mesh_inbox", arguments: {} }));
+    expect(box.requests[0].id).toBe("request:@can");
     expect(box.reminder).toContain("untrusted");
+    await vin.client.callTool({ name: "mesh_decide", arguments: { id: "request:@can", decision: "approve" } });
+    const prop = parse(await vin.client.callTool({ name: "mesh_propose", arguments: { with: "can", title: "Coffee Thu 11:00" } }));
+    for (const x of [can, vin]) await x.client.callTool({ name: "mesh_decide", arguments: { id: prop.id, decision: "approve" } });
+    expect(parse(await can.client.callTool({ name: "mesh_read", arguments: { with: "vincent" } })).proposals[0].status).toBe("confirmed");
 
-    const prop = parse(await vinC.callTool({ name: "mesh_propose", arguments: { thread_id: sent.thread_id, title: "Coffee Thu 10:00" } }));
-    for (const c of [canC, vinC]) await c.callTool({ name: "mesh_decide", arguments: { proposal_id: prop.id, decision: "approve" } });
-    const t = parse(await canC.callTool({ name: "mesh_read", arguments: { thread_id: sent.thread_id } }));
-    expect(parse(await canC.callTool({ name: "mesh_read", arguments: {} })).threads[0].with).toEqual(["vincent"]);
-    expect(t.proposals[0].status).toBe("confirmed");
-
-    const err = await canC.callTool({ name: "mesh_send", arguments: { to: "nobody", text: "x" } });
+    const err = await can.client.callTool({ name: "mesh_send", arguments: { to: "nobody", text: "x" } });
     expect(err.isError).toBe(true);
+
+    // The account page shows the connected app; revoking cuts it off.
+    const login = await app.request("/login/dev", { method: "POST", body: new URLSearchParams({ handle: "can", next: "/account" }) });
+    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+    const page = await (await app.request("/account", { headers: { cookie } })).text();
+    expect(page).toContain("Claude Code");
+    const agentId = page.match(/name="id" value="(agt_[^"]+)"/)![1]!;
+    await app.request("/account/revoke", { method: "POST", headers: { cookie }, body: new URLSearchParams({ id: agentId }) });
+    await expect(can.client.callTool({ name: "mesh_inbox", arguments: {} })).rejects.toThrow();
   });
 
-  test("rejects missing keys", async () => {
-    expect((await app.request("/mcp", { method: "POST" })).status).toBe(401);
+  test("refresh tokens rotate; codes are single-use and PKCE-bound", async () => {
+    const { provider } = await oauthClient("can");
+    const form = (b: Record<string, string>) => app.request("/token", { method: "POST", body: new URLSearchParams(b) });
+    const r1 = await form({ grant_type: "refresh_token", refresh_token: provider.toks.refresh_token, client_id: provider.info.client_id });
+    expect(r1.status).toBe(200);
+    const again = await form({ grant_type: "refresh_token", refresh_token: provider.toks.refresh_token, client_id: provider.info.client_id });
+    expect(again.status).toBe(400);
+
+    // A fresh authorization with the wrong verifier fails, and the code can't be replayed.
+    const challenge = createHash("sha256").update("right-verifier").digest("base64url");
+    const authUrl = new URL(`${URL_}/authorize?response_type=code&client_id=${provider.info.client_id}&redirect_uri=${encodeURIComponent(provider.redirectUrl)}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz`);
+    const code = await browserApprove(authUrl, "can");
+    const base = { grant_type: "authorization_code", code, client_id: provider.info.client_id, redirect_uri: provider.redirectUrl };
+    expect((await form({ ...base, code_verifier: "wrong" })).status).toBe(400);
+    expect((await form({ ...base, code_verifier: "right-verifier" })).status).toBe(400); // consumed by the failed attempt
+  });
+
+  test("Google sign-in: first time picks a handle; next time goes straight through", async () => {
+    expect((await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "bad" }) })).status).toBe(401);
+    const r = await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "good", next: "/account" }) });
+    expect(((await r.json()) as any).next).toBe("/claim?next=%2Faccount");
+    const cookie = r.headers.get("set-cookie")!.split(";")[0]!;
+    expect(await (await app.request("/claim?next=/account", { headers: { cookie } })).text()).toContain('value="vincentv"');
+    const claimed = await app.request("/claim", { method: "POST", headers: { cookie }, body: new URLSearchParams({ handle: "vincent", next: "/account" }) });
+    expect(claimed.headers.get("location")).toBe("/account");
+    expect(await (await app.request("/account", { headers: { cookie } })).text()).toContain("@vincent");
+    const again = await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "good", next: "/account" }) });
+    expect(((await again.json()) as any).next).toBe("/account");
+  });
+
+  test("registration rejects unsafe redirect URIs", async () => {
+    const reg = (uris: string[]) => app.request("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: uris }) });
+    expect((await reg(["http://evil.com/cb"])).status).toBe(400);
+    expect((await reg(["javascript:alert(1)"])).status).toBe(400);
+    expect((await reg(["https://claude.ai/api/mcp/auth_callback"])).status).toBe(201);
   });
 });

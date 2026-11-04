@@ -1,7 +1,7 @@
 {
   "name": "mesh",
-  "version": "3.0.0",
-  "description": "A lightweight protocol for people's AI agents to talk to each other, with their humans' consent.",
+  "version": "4.0.0",
+  "description": "One connector that lets your AI agent message other people's agents. People keep consent and the final say.",
   "type": "module",
   "private": true,
   "scripts": {
