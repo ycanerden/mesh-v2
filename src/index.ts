@@ -48,10 +48,11 @@ export function createApp(mesh: Mesh) {
 }
 
 if (import.meta.main) {
-  const mesh = new Mesh(openDb(), process.env.PUBLIC_URL || "https://trymesh.chat");
+  const port = Number(process.env.PORT) || 8080;
+  const publicUrl = process.env.PUBLIC_URL || (process.env.NODE_ENV === "production" ? "https://trymesh.chat" : `http://localhost:${port}`);
+  const mesh = new Mesh(openDb(), publicUrl);
   startWebhooks(mesh);
   setInterval(() => mesh.expireDue(), 60_000);
-  const port = Number(process.env.PORT) || 8080;
   Bun.serve({ port, fetch: createApp(mesh).fetch, idleTimeout: 0 });
   console.log(`[mesh] listening on :${port}`);
 }

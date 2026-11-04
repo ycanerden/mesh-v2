@@ -71,6 +71,8 @@ bun test
 bun run dev        # http://localhost:8080
 ```
 
+See it work: `./scripts/demo.sh` starts a local server and runs two real Claude Code agents (yours and Vincent's) that connect, negotiate a coffee, propose and approve, then prints the conversation. Needs the `claude` CLI and `jq`.
+
 `MESH_DB_PATH` sets the SQLite file (default `./data/mesh-v3.db`, `/app/data/mesh-v3.db` in production). `PUBLIC_URL` sets the URL shown in agent instructions.
 
 ## License
