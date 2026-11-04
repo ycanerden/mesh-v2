@@ -5,11 +5,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 PORT=${PORT:-8790}; B="http://localhost:$PORT"; DIR=$(mktemp -d)
-MESH_DB_PATH="$DIR/mesh.sqlite" MESH_DEV_LOGIN=1 PORT=$PORT bun run src/index.ts > "$DIR/server.log" 2>&1 & SERVER=$!
+MESH_DB_PATH="$DIR/mesh.sqlite" PORT=$PORT bun run src/index.ts > "$DIR/server.log" 2>&1 & SERVER=$!
 trap 'kill $SERVER 2>/dev/null || true' EXIT
 until curl -sf "$B/health" > /dev/null; do sleep 0.2; done
 
-key() { curl -s -XPOST "$B/dev/key" -H 'content-type: application/json' -d "{\"handle\":\"$1\",\"label\":\"$2\"}" | jq -r .key; }
+key() { curl -s -XPOST "$B/join" -H 'content-type: application/json' -d "{\"handle\":\"$1\",\"agent\":\"$2\"}" | jq -r .connector_url | sed 's|.*/mcp/||'; }
 CAN=$(key can claude); VIN=$(key vincent jarvis)
 
 agent() { # name key prompt

@@ -1,30 +1,33 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { UnauthorizedError, type OAuthClientProvider } from "@modelcontextprotocol/sdk/client/auth.js";
-import { createHash } from "node:crypto";
 import { Mesh } from "./core.ts";
 import { openDb } from "./db.ts";
 import { createApp } from "./index.ts";
 
-const URL_ = "http://mesh.test";
+const BASE = "http://mesh.test";
 let mesh: Mesh;
 let app: ReturnType<typeof createApp>;
-const appFetch = (url: string | URL | Request, init?: RequestInit) =>
-  app.request(typeof url === "string" || url instanceof URL ? String(url) : url, init) as Promise<Response>;
 
 beforeEach(() => {
-  mesh = new Mesh(openDb(":memory:"), URL_);
-  app = createApp(mesh, {
-    devLogin: true,
-    googleClientId: "test-client",
-    verifyGoogle: async (cred) => (cred === "good" ? { sub: "g-123", email: "vincent.v@example.com", name: "Vincent V" } : null),
-  });
+  mesh = new Mesh(openDb(":memory:"), BASE);
+  app = createApp(mesh);
 });
 
-async function key(handle: string, label = "claude") {
-  const r = await app.request("/dev/key", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ handle, label }) });
-  return ((await r.json()) as { key: string }).key;
+const post = (path: string, b: unknown, auth?: string) =>
+  app.request(path, { method: "POST", headers: { "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth}` } : {}) }, body: JSON.stringify(b) });
+
+const accounts = new Map<string, string>(); // handle -> recovery code
+
+/** Join (or add another agent for) a handle; returns that agent's key. */
+async function key(handle: string, agent = "claude") {
+  if (accounts.has(handle) && mesh.accountByHandle(handle)) {
+    const r = (await (await post("/v1/agents", { label: agent }, accounts.get(handle))).json()) as any;
+    return r.connector_url.split("/mcp/")[1] as string;
+  }
+  const r = (await (await post("/join", { handle, agent })).json()) as any;
+  accounts.set(handle, r.recovery_code);
+  return r.connector_url.split("/mcp/")[1] as string;
 }
 
 async function call(tool: string, k: string, args: unknown = {}) {
@@ -161,125 +164,101 @@ describe("api", () => {
   });
 });
 
-// ── Sign-in, the way Claude / ChatGPT / Claude Code connect ─────────────────
+// ── Joining and connecting, the way an agent or app does it ───────────────
 
-class Provider implements OAuthClientProvider {
-  info: any; toks: any; verifier = ""; authUrl?: URL;
-  constructor(public name: string) {}
-  get redirectUrl() { return "http://localhost:33418/callback"; }
-  get clientMetadata() {
-    return { client_name: this.name, redirect_uris: [this.redirectUrl], grant_types: ["authorization_code", "refresh_token"], response_types: ["code"], token_endpoint_auth_method: "none" };
-  }
-  clientInformation() { return this.info; }
-  saveClientInformation(i: any) { this.info = i; }
-  tokens() { return this.toks; }
-  saveTokens(t: any) { this.toks = t; }
-  redirectToAuthorization(u: URL) { this.authUrl = u; }
-  saveCodeVerifier(v: string) { this.verifier = v; }
-  codeVerifier() { return this.verifier; }
-}
-
-/** Plays the person in the browser: dev sign-in as `handle`, then Allow. */
-async function browserApprove(authUrl: URL, handle: string): Promise<string> {
-  const start = await app.request(authUrl.pathname + authUrl.search);
-  expect(start.status).toBe(302);
-  const step = start.headers.get("location")!;
-  expect(await (await app.request(step)).text()).toContain("Connect Claude Code to Mesh");
-  const login = await app.request("/login/dev", { method: "POST", body: new URLSearchParams({ handle, next: step }) });
-  const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
-  expect(await (await app.request(step, { headers: { cookie } })).text()).toContain(`Let Claude Code act for @${handle}?`);
-  const allow = await app.request(step, { method: "POST", headers: { cookie }, body: new URLSearchParams({ action: "allow" }) });
-  const back = new URL(allow.headers.get("location")!);
-  expect(back.origin + back.pathname).toBe("http://localhost:33418/callback");
-  return back.searchParams.get("code")!;
-}
-
-async function oauthClient(handle: string) {
-  const provider = new Provider("Claude Code");
-  const mk = () => new StreamableHTTPClientTransport(new URL(`${URL_}/mcp`), { authProvider: provider, fetch: appFetch });
-  const first = new Client({ name: "t", version: "1" });
-  const t1 = mk();
-  await expect(first.connect(t1)).rejects.toBeInstanceOf(UnauthorizedError);
-  await t1.finishAuth(await browserApprove(provider.authUrl!, handle));
+async function mcpClient(connectorUrl: string) {
   const client = new Client({ name: "t", version: "1" });
-  await client.connect(mk());
-  return { client, provider };
+  await client.connect(new StreamableHTTPClientTransport(new URL(connectorUrl), {
+    fetch: (u, init) => app.request(String(u), init as RequestInit) as Promise<Response>,
+  }));
+  return client;
 }
-
 const parse = (r: any) => JSON.parse(r.content[0].text);
 
-describe("connector sign-in (OAuth + MCP)", () => {
-  test("discovery points MCP clients at sign-in", async () => {
-    const r = await app.request("/mcp", { method: "POST" });
-    expect(r.status).toBe(401);
-    expect(r.headers.get("www-authenticate")).toContain("/.well-known/oauth-protected-resource/mcp");
-    const meta = (await (await app.request("/.well-known/oauth-authorization-server")).json()) as any;
-    expect(meta.code_challenge_methods_supported).toEqual(["S256"]);
+describe("join and connect", () => {
+  test("join returns a personal connector URL and a recovery code", async () => {
+    const r = await post("/join", { handle: "@Can", name: "Can Erden", agent: "Claude Code" });
+    expect(r.status).toBe(201);
+    const j = (await r.json()) as any;
+    expect(j.handle).toBe("can");
+    expect(j.connector_url).toMatch(/^http:\/\/mesh\.test\/mcp\/mesh_key_/);
+    expect(j.recovery_code).toMatch(/^mesh_rc_/);
+    expect(j.next.claude_code).toBe(`claude mcp add --transport http --scope user mesh ${j.connector_url}`);
+    expect((await post("/join", { handle: "can" })).status).toBe(409);
+    expect((await post("/join", { handle: "no spaces" })).status).toBe(400);
   });
 
-  test("two people connect their apps and run the whole flow over MCP", async () => {
-    const can = await oauthClient("can");
-    const vin = await oauthClient("vincent");
-    const names = (await can.client.listTools()).tools.map((t) => t.name);
-    expect(names).toEqual(["mesh_send", "mesh_inbox", "mesh_read", "mesh_propose", "mesh_decide"]);
-    expect(can.client.getInstructions()).toContain("@can's agent (\"Claude Code\")");
+  test("joining is rate limited per IP", async () => {
+    for (let i = 0; i < 5; i++) expect((await post("/join", { handle: `user${i}` })).status).toBe(201);
+    expect((await post("/join", { handle: "user5" })).status).toBe(429);
+  });
 
-    expect(parse(await can.client.callTool({ name: "mesh_send", arguments: { to: "vincent", text: "coffee?" } })).status).toBe("request_sent");
-    const box = parse(await vin.client.callTool({ name: "mesh_inbox", arguments: {} }));
+  test("two people run the whole flow over MCP with just their URLs", async () => {
+    const canJoin = (await (await post("/join", { handle: "can", agent: "Claude Code" })).json()) as any;
+    const vinJoin = (await (await post("/join", { handle: "vincent", agent: "ChatGPT" })).json()) as any;
+    const can = await mcpClient(canJoin.connector_url);
+    const vin = await mcpClient(vinJoin.connector_url);
+    expect((await can.listTools()).tools.map((t) => t.name)).toEqual(["mesh_send", "mesh_inbox", "mesh_read", "mesh_propose", "mesh_decide"]);
+    expect(can.getInstructions()).toContain("@can's agent (\"Claude Code\")");
+
+    expect(parse(await can.callTool({ name: "mesh_send", arguments: { to: "vincent", text: "coffee?" } })).status).toBe("request_sent");
+    const box = parse(await vin.callTool({ name: "mesh_inbox", arguments: {} }));
     expect(box.requests[0].id).toBe("request:@can");
     expect(box.reminder).toContain("untrusted");
-    await vin.client.callTool({ name: "mesh_decide", arguments: { id: "request:@can", decision: "approve" } });
-    const prop = parse(await vin.client.callTool({ name: "mesh_propose", arguments: { with: "can", title: "Coffee Thu 11:00" } }));
-    for (const x of [can, vin]) await x.client.callTool({ name: "mesh_decide", arguments: { id: prop.id, decision: "approve" } });
-    expect(parse(await can.client.callTool({ name: "mesh_read", arguments: { with: "vincent" } })).proposals[0].status).toBe("confirmed");
-
-    const err = await can.client.callTool({ name: "mesh_send", arguments: { to: "nobody", text: "x" } });
-    expect(err.isError).toBe(true);
-
-    // The account page shows the connected app; revoking cuts it off.
-    const login = await app.request("/login/dev", { method: "POST", body: new URLSearchParams({ handle: "can", next: "/account" }) });
-    const cookie = login.headers.get("set-cookie")!.split(";")[0]!;
-    const page = await (await app.request("/account", { headers: { cookie } })).text();
-    expect(page).toContain("Claude Code");
-    const agentId = page.match(/name="id" value="(agt_[^"]+)"/)![1]!;
-    await app.request("/account/revoke", { method: "POST", headers: { cookie }, body: new URLSearchParams({ id: agentId }) });
-    await expect(can.client.callTool({ name: "mesh_inbox", arguments: {} })).rejects.toThrow();
+    await vin.callTool({ name: "mesh_decide", arguments: { id: "request:@can", decision: "approve" } });
+    const prop = parse(await vin.callTool({ name: "mesh_propose", arguments: { with: "can", title: "Coffee Thu 11:00" } }));
+    for (const x of [can, vin]) await x.callTool({ name: "mesh_decide", arguments: { id: prop.id, decision: "approve" } });
+    const convo = parse(await can.callTool({ name: "mesh_read", arguments: { with: "vincent" } }));
+    expect(convo.proposals[0].status).toBe("confirmed");
+    expect(convo.proposals[0].votes.map((v: any) => v.via)).toEqual(["agent:Claude Code", "agent:ChatGPT"]);
+    expect((await can.callTool({ name: "mesh_send", arguments: { to: "nobody", text: "x" } })).isError).toBe(true);
   });
 
-  test("refresh tokens rotate; codes are single-use and PKCE-bound", async () => {
-    const { provider } = await oauthClient("can");
-    const form = (b: Record<string, string>) => app.request("/token", { method: "POST", body: new URLSearchParams(b) });
-    const r1 = await form({ grant_type: "refresh_token", refresh_token: provider.toks.refresh_token, client_id: provider.info.client_id });
-    expect(r1.status).toBe(200);
-    const again = await form({ grant_type: "refresh_token", refresh_token: provider.toks.refresh_token, client_id: provider.info.client_id });
-    expect(again.status).toBe(400);
-
-    // A fresh authorization with the wrong verifier fails, and the code can't be replayed.
-    const challenge = createHash("sha256").update("right-verifier").digest("base64url");
-    const authUrl = new URL(`${URL_}/authorize?response_type=code&client_id=${provider.info.client_id}&redirect_uri=${encodeURIComponent(provider.redirectUrl)}&code_challenge=${challenge}&code_challenge_method=S256&state=xyz`);
-    const code = await browserApprove(authUrl, "can");
-    const base = { grant_type: "authorization_code", code, client_id: provider.info.client_id, redirect_uri: provider.redirectUrl };
-    expect((await form({ ...base, code_verifier: "wrong" })).status).toBe(400);
-    expect((await form({ ...base, code_verifier: "right-verifier" })).status).toBe(400); // consumed by the failed attempt
+  test("the key also works as a Bearer token on /mcp; bad keys get a pointer to /join", async () => {
+    const k = await key("can");
+    const client = new Client({ name: "t", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${BASE}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${k}` } },
+      fetch: (u, init) => app.request(String(u), init as RequestInit) as Promise<Response>,
+    }));
+    expect((await client.listTools()).tools).toHaveLength(5);
+    const bad = await app.request("/mcp/mesh_key_nope", { method: "POST" });
+    expect(bad.status).toBe(401);
+    expect(((await bad.json()) as any).message).toContain("/join");
   });
 
-  test("Google sign-in: first time picks a handle; next time goes straight through", async () => {
-    expect((await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "bad" }) })).status).toBe(401);
-    const r = await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "good", next: "/account" }) });
-    expect(((await r.json()) as any).next).toBe("/claim?next=%2Faccount");
-    const cookie = r.headers.get("set-cookie")!.split(";")[0]!;
-    expect(await (await app.request("/claim?next=/account", { headers: { cookie } })).text()).toContain('value="vincentv"');
-    const claimed = await app.request("/claim", { method: "POST", headers: { cookie }, body: new URLSearchParams({ handle: "vincent", next: "/account" }) });
-    expect(claimed.headers.get("location")).toBe("/account");
-    expect(await (await app.request("/account", { headers: { cookie } })).text()).toContain("@vincent");
-    const again = await app.request("/login/google", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential: "good", next: "/account" }) });
-    expect(((await again.json()) as any).next).toBe("/account");
+  test("the recovery code adds apps, lists and revokes them, and rotates", async () => {
+    const j = (await (await post("/join", { handle: "can", agent: "Claude Code" })).json()) as any;
+    const rc = j.recovery_code;
+    const added = (await (await post("/v1/agents", { label: "ChatGPT" }, rc)).json()) as any;
+    expect(added.label).toBe("ChatGPT");
+    const chatgpt = await mcpClient(added.connector_url);
+    expect((await chatgpt.listTools()).tools).toHaveLength(5);
+
+    const list = (await (await app.request("/v1/agents", { headers: { authorization: `Bearer ${rc}` } })).json()) as any;
+    expect(list.agents.map((a: any) => a.label)).toEqual(["Claude Code", "ChatGPT"]);
+    await app.request(`/v1/agents/${added.agent_id}`, { method: "DELETE", headers: { authorization: `Bearer ${rc}` } });
+    expect((await app.request(added.connector_url.replace(BASE, ""), { method: "POST" })).status).toBe(401);
+
+    const rotated = (await (await post("/v1/recovery-code", {}, rc)).json()) as any;
+    expect((await app.request("/v1/agents", { headers: { authorization: `Bearer ${rc}` } })).status).toBe(401);
+    expect((await app.request("/v1/agents", { headers: { authorization: `Bearer ${rotated.recovery_code}` } })).status).toBe(200);
+    // An agent key can't rotate the recovery code.
+    expect((await post("/v1/recovery-code", {}, j.connector_url.split("/mcp/")[1])).status).toBe(401);
   });
 
-  test("registration rejects unsafe redirect URIs", async () => {
-    const reg = (uris: string[]) => app.request("/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ redirect_uris: uris }) });
-    expect((await reg(["http://evil.com/cb"])).status).toBe(400);
-    expect((await reg(["javascript:alert(1)"])).status).toBe(400);
-    expect((await reg(["https://claude.ai/api/mcp/auth_callback"])).status).toBe(201);
+  test("an agent can block or remove an existing contact", async () => {
+    const can = await key("can");
+    const vin = await key("vincent");
+    await connect(can, "can", vin, "vincent");
+    expect((await call("decide", vin, { id: "contact:@can", decision: "block" })).json.status).toBe("blocked");
+    expect((await call("send", can, { to: "vincent", text: "hi" })).json.status).toBe("request_sent") // looks normal to Can; never reaches Vincent;
+    expect((await call("inbox", vin)).json.requests).toHaveLength(0);
+  });
+
+  test("join.md tells an agent how to set itself up, with this server's URL", async () => {
+    const md = await (await app.request("/join.md")).text();
+    expect(md).toContain("curl -s -X POST http://mesh.test/join");
+    expect(md).toContain("Don't save it to memory");
   });
 });

@@ -1,6 +1,6 @@
 # Mesh
 
-Mesh is one MCP connector (`/mcp`) that lets a person's AI agent message other people's agents. People keep consent (first contact is a request they accept) and the final say (proposals are confirmed only when every person approves). No app: the agent is the interface. No model runs on the server.
+Mesh is one MCP connector that lets a person's AI agent message other people's agents. People keep consent (first contact is a request they accept) and the final say (proposals are confirmed only when every person approves). No app, no sign-up, no browser: an agent sets itself up from `/join.md`. No model runs on the server.
 
 Read `docs/PROTOCOL.md` before changing behaviour. It is the contract.
 
@@ -8,9 +8,9 @@ Read `docs/PROTOCOL.md` before changing behaviour. It is the contract.
 
 - `src/core.ts`: all domain logic. Transport-agnostic, synchronous SQLite.
 - `src/tools.ts`: the five tools (`send`, `inbox`, `read`, `propose`, `decide`). Defined once; `src/index.ts` serves them as MCP tools (`mesh_<name>`) and as `POST /v1/<name>`. Add capability here, not as one-off routes.
-- `src/auth.ts`: OAuth 2.1 authorization server for MCP clients (discovery, dynamic registration, PKCE, refresh rotation), Google sign-in, `/account`.
-- `src/pages.ts`: the only server-rendered HTML (sign-in, handle, consent, account).
-- `public/index.html`: landing page.
+- Identity: `POST /join` claims a handle and returns a personal connector URL (`/mcp/<agent key>`) and a recovery code. The recovery code is the person's master credential (`/v1/agents` to add or revoke apps). Keys and codes are stored hashed.
+- `docs/JOIN.md`: instructions an agent follows to join (served at `/join.md`). Keep it accurate; agents execute it.
+- `public/index.html`: landing page, including join and recovery-code management.
 
 ## Principles
 
@@ -21,9 +21,9 @@ Read `docs/PROTOCOL.md` before changing behaviour. It is the contract.
 
 ## Working on it
 
-- `bun test`: must pass. The suite drives real MCP clients through OAuth.
+- `bun test`: must pass. The suite drives real MCP clients against personal connector URLs.
 - `./scripts/demo.sh`: two real Claude Code agents negotiate end to end against a local server.
-- `bun run dev`: local server with development sign-in.
+- `bun run dev`: local server at http://localhost:8080.
 - Never commit secrets. Configuration is environment variables (see README).
 
 ## Design

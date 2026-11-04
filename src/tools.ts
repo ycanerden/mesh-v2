@@ -54,10 +54,10 @@ export const tools = {
   },
   decide: {
     description:
-      "Record your person's decision. id is a proposal id (approve | decline | cancel) or a request id like \"request:@vincent\" (approve | decline | block). Only call after your person has told you their decision.",
+      "Record your person's decision. id is a proposal id (approve | decline | cancel), a request id like \"request:@vincent\" (approve | decline | block), or \"contact:@vincent\" to block or remove someone. Only call after your person has told you their decision.",
     input: {
       id: z.string(),
-      decision: z.enum(["approve", "decline", "block", "cancel"]),
+      decision: z.enum(["approve", "decline", "block", "cancel", "remove"]),
       note: z.string().optional(),
     },
     run: (m: Mesh, p: Principal, a: any) => m.decide(p, a),

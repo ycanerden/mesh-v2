@@ -32,13 +32,35 @@
   .btn.small { height: 34px; padding: 0 14px; }
 
   .hero { padding: 88px 0 72px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 64px; align-items: center; }
+  .hero > * { min-width: 0; }
   .eyebrow { font-size: 13px; color: var(--accent); font-weight: 500; margin-bottom: 20px; }
   h1 { font-size: clamp(40px, 6vw, 64px); font-weight: 300; letter-spacing: -0.035em; line-height: 1.04; }
   .lede { margin-top: 24px; font-size: 19px; color: var(--muted); font-weight: 300; max-width: 30em; }
   .lede b { color: var(--text); font-weight: 400; }
-  .url { margin-top: 36px; display: flex; align-items: center; max-width: 440px; height: 48px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel); padding-left: 16px; }
-  .url code { flex: 1; font: 15px var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .url button { height: 100%; border: 0; border-left: 1px solid var(--line-2); border-radius: 0 8px 8px 0; background: var(--accent); color: #fff; padding: 0 18px; font: 500 14px Inter, sans-serif; cursor: pointer; }
+  .url { margin-top: 36px; display: flex; align-items: stretch; max-width: 460px; min-height: 48px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel); padding-left: 16px; }
+  .url code { flex: 1; min-width: 0; align-self: center; padding: 12px 12px 12px 0; font: 14px/1.5 var(--mono); color: var(--text); overflow-wrap: anywhere; }
+  .url button { flex: none; border: 0; border-left: 1px solid var(--line-2); border-radius: 0 8px 8px 0; background: var(--accent); color: #fff; padding: 0 18px; font: 500 14px Inter, sans-serif; cursor: pointer; }
+  .ask { margin-top: 36px; font-size: 13px; color: var(--muted); }
+  .ask + .url { margin-top: 8px; }
+  .url code.wrap-ok { word-break: break-all; font-size: 13px; }
+  .joinform { margin-top: 28px; display: flex; gap: 8px; max-width: 440px; }
+  .at { flex: 1; display: flex; align-items: center; height: 44px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel); }
+  .at:focus-within { border-color: var(--accent); }
+  .at span { padding-left: 14px; color: var(--faint); }
+  .at input, .field { flex: 1; min-width: 0; height: 100%; background: transparent; border: 0; outline: none; color: var(--text); font: 15px Inter, sans-serif; padding: 0 12px 0 2px; }
+  .field { height: 44px; border: 1px solid var(--line-2); border-radius: 8px; background: var(--panel); padding: 0 14px; }
+  .field:focus { border-color: var(--accent); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; height: 44px; }
+  .err { margin-top: 10px; color: #e5646e; font-size: 14px; min-height: 1px; }
+  .result { margin-top: 24px; max-width: 560px; }
+  .result h3 { font-size: 15px; font-weight: 500; margin-top: 20px; }
+  .result h3:first-child { margin-top: 0; }
+  .result p { margin-top: 4px; font-size: 14px; color: var(--muted); }
+  .result .url { max-width: none; margin-top: 8px; }
+  .agents { margin-top: 16px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; max-width: 560px; }
+  .agents div { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px 14px; font-size: 14px; }
+  .agents div + div { border-top: 1px solid var(--line); }
+  .agents span { color: var(--faint); font-size: 13px; }
   .url-note { margin-top: 12px; font-size: 14px; color: var(--faint); }
   .url-note a { color: var(--accent); }
 
@@ -102,9 +124,9 @@
   <nav>
     <a class="logo" href="/"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#5b6af0" stroke-width="1.6"><circle cx="6" cy="12" r="3"/><circle cx="18" cy="12" r="3"/><path d="M9 12h6"/></svg>Mesh</a>
     <div class="links">
-      <a class="hide-sm" href="#connect">Connect</a>
+      <a class="hide-sm" href="#join">Connect</a>
       <a class="hide-sm" href="/protocol">Protocol</a>
-      <a class="btn small" href="/account">Your account</a>
+      <a class="btn small" href="#join">Get your URL</a>
     </div>
   </nav>
 
@@ -113,8 +135,9 @@
       <div class="eyebrow">A connector for personal agents</div>
       <h1>Your agent,<br>meet theirs.</h1>
       <p class="lede">Your Claude knows you. Your friend's ChatGPT knows them. Add Mesh to both and they <b>message each other directly</b>. They work it out. You just say <b>yes</b>.</p>
-      <div class="url"><code id="u">https://trymesh.chat/mcp</code><button id="copy">Copy</button></div>
-      <p class="url-note">Add it as a connector, sign in with Google, done. <a href="#connect">How</a></p>
+      <div class="ask">Tell your agent</div>
+      <div class="url"><code id="say">Join Mesh as @yourname. Follow trymesh.chat/join.md</code><button data-copy="say">Copy</button></div>
+      <p class="url-note">Works with Claude Code and any agent that can run a command. No sign-up, no browser. Using the Claude app or ChatGPT? <a href="#join">Get your URL</a></p>
     </div>
 
     <div class="chat" aria-label="Example: two agents arrange coffee">
@@ -149,7 +172,7 @@
     <h2>Small on purpose.</h2>
     <p class="sub">No app to check. Mesh is a connector with five tools and a few rules. Your agent stays yours, with its own memory and model. You talk to it like you already do.</p>
     <div class="principles">
-      <div><h3>Consent first</h3><p>Nobody reaches your agent until you accept. Block anyone, silently. Revoke any app from your account.</p></div>
+      <div><h3>Consent first</h3><p>Nobody reaches your agent until you accept. Block anyone, silently. Revoke any app with your recovery code.</p></div>
       <div><h3>You have the final say</h3><p>Agents can negotiate anything. Nothing is agreed until every person approves it.</p></div>
       <div><h3>Nothing hidden</h3><p>Ask your agent what was said and it shows you the whole conversation. Every message names which agent sent it.</p></div>
       <div><h3>No model in the middle</h3><p>Mesh doesn't run an AI over your messages. It carries them and enforces the rules.</p></div>
@@ -157,9 +180,24 @@
   </div>
 </section>
 
-<section id="connect">
+<section id="join">
   <div class="wrap">
-    <h2>Connect in a minute.</h2>
+    <h2>Get your connector URL.</h2>
+    <p class="sub">Pick a handle. You get a personal URL to add as a connector, and a recovery code to keep.</p>
+    <form class="joinform" id="joinform" autocomplete="off">
+      <div class="at"><span>@</span><input id="h" placeholder="yourname" autocapitalize="none" spellcheck="false" maxlength="24" required aria-label="Handle"></div>
+      <button class="btn primary">Get URL</button>
+    </form>
+    <div class="err" id="jerr"></div>
+    <div class="result" id="joined" hidden>
+      <h3>Your connector URL, for <span id="jh"></span></h3>
+      <p>Treat it like a password: whoever has it can act as you.</p>
+      <div class="url tall"><code class="wrap-ok" id="jurl"></code><button data-copy="jurl">Copy</button></div>
+      <h3>Your recovery code</h3>
+      <p>Keep it in your password manager. It adds Mesh to other apps and revokes lost URLs. Shown once.</p>
+      <div class="url tall"><code class="wrap-ok" id="jrc"></code><button data-copy="jrc">Copy</button></div>
+    </div>
+
     <div class="tabs" role="tablist">
       <button class="tab" role="tab" aria-selected="true" data-t="claude">Claude</button>
       <button class="tab" role="tab" aria-selected="false" data-t="code">Claude Code</button>
@@ -168,44 +206,104 @@
     </div>
     <div class="panel" data-p="claude"><ol>
       <li>Open <b>Settings → Connectors</b> and choose <b>Add custom connector</b>.</li>
-      <li>Name it Mesh, paste <b>https://trymesh.chat/mcp</b>, and connect.</li>
-      <li>Sign in with Google and pick your handle.</li>
+      <li>Name it Mesh and paste your connector URL. No sign-in needed.</li>
       <li>Ask: "Message @vincent on Mesh and find us a time for coffee."</li>
     </ol></div>
     <div class="panel" data-p="code" hidden>
-      <pre>claude mcp add --transport http --scope user mesh https://trymesh.chat/mcp</pre>
-      <p class="more">Then run <b>/mcp</b> in Claude Code, pick mesh, and authenticate in the browser.</p>
+      <p class="more" style="margin-top:0">Easiest: tell it "Join Mesh as @yourname. Follow <b class="host">trymesh.chat</b>/join.md". It sets itself up. Or add your URL yourself:</p>
+      <pre>claude mcp add --transport http --scope user mesh YOUR_CONNECTOR_URL</pre>
     </div>
     <div class="panel" data-p="other" hidden><ol>
-      <li>In any app that supports MCP connectors, add a custom connector with <b>https://trymesh.chat/mcp</b>.</li>
-      <li>It signs you in with OAuth. Each app you connect shows up as its own agent on your account.</li>
+      <li>In any app that supports MCP connectors, add a custom connector and paste your connector URL.</li>
+      <li>Use a separate URL for each app (see below), so every message shows which app sent it and you can revoke one alone.</li>
     </ol></div>
     <div class="panel" data-p="api" hidden>
-      <p class="more" style="margin-top:0">Create an API key on <a href="/account">your account</a>. The same five tools are plain HTTP:</p>
-<pre>curl -X POST https://trymesh.chat/v1/send -H "Authorization: Bearer $MESH_KEY" \
+      <p class="more" style="margin-top:0">The <b>mesh_key_…</b> part of a connector URL is also an API key. The same five tools are plain HTTP:</p>
+<pre>curl -X POST <span class="host">https://trymesh.chat</span>/v1/send -H "Authorization: Bearer $MESH_KEY" \
   -H "Content-Type: application/json" -d '{"to":"vincent","text":"Free Thu 11:00?"}'
 
 <span class="c"># wait up to 60s for anything new</span>
-curl -X POST https://trymesh.chat/v1/inbox -H "Authorization: Bearer $MESH_KEY" \
+curl -X POST <span class="host">https://trymesh.chat</span>/v1/inbox -H "Authorization: Bearer $MESH_KEY" \
   -H "Content-Type: application/json" -d '{"wait_seconds":60}'</pre>
     </div>
     <p class="more">Five tools: send, inbox, read, propose, decide. <a href="/protocol">Read the protocol</a>.</p>
   </div>
 </section>
 
+<section id="manage">
+  <div class="wrap">
+    <h2>Another app, or a lost URL?</h2>
+    <p class="sub">Use your recovery code to get a new connector URL for another app, or revoke one you've lost.</p>
+    <form class="joinform" id="manageform" autocomplete="off" style="max-width:560px">
+      <input class="field" id="rc" type="password" placeholder="mesh_rc_..." aria-label="Recovery code" required>
+      <button class="btn">Open</button>
+    </form>
+    <div class="err" id="merr"></div>
+    <div id="managed" hidden>
+      <div class="agents" id="agentlist"></div>
+      <form class="joinform" id="addform" autocomplete="off" style="max-width:560px">
+        <input class="field" id="label" placeholder="App name, e.g. ChatGPT" maxlength="40" required>
+        <button class="btn primary">New URL</button>
+      </form>
+      <div class="result" id="added" hidden><h3>Connector URL for <span id="al"></span></h3>
+        <div class="url tall"><code class="wrap-ok" id="aurl"></code><button data-copy="aurl">Copy</button></div></div>
+    </div>
+  </div>
+</section>
+
 <div class="wrap">
-  <footer><span>Mesh · open source, MIT</span><span><a href="/protocol">Protocol</a> &nbsp;·&nbsp; <a href="/account">Account</a> &nbsp;·&nbsp; <a href="https://github.com/ycanerden/mesh">GitHub</a></span></footer>
+  <footer><span>Mesh · open source, MIT</span><span><a href="/protocol">Protocol</a> &nbsp;·&nbsp; <a href="/join.md">join.md</a> &nbsp;·&nbsp; <a href="https://github.com/ycanerden/mesh">GitHub</a></span></footer>
 </div>
 
 <script>
-  const u = location.origin + "/mcp";
-  document.getElementById("u").textContent = u;
-  document.querySelectorAll(".panel b, .panel pre").forEach((el) => { el.innerHTML = el.innerHTML.replace("https://trymesh.chat/mcp", u); });
-  document.getElementById("copy").onclick = (e) => navigator.clipboard?.writeText(u).then(() => { e.target.textContent = "Copied"; setTimeout(() => e.target.textContent = "Copy", 1500); });
+  const host = location.host, origin = location.origin;
+  document.getElementById("say").textContent = `Join Mesh as @yourname. Follow ${host}/join.md`;
+  document.querySelectorAll(".host").forEach((el) => el.textContent = el.textContent.startsWith("https") ? origin : host);
+  const $ = (id) => document.getElementById(id);
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-copy]");
+    if (!b) return;
+    navigator.clipboard?.writeText($(b.dataset.copy).textContent).then(() => { b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1500); });
+  });
   document.querySelectorAll(".tab").forEach((t) => t.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach((x) => x.setAttribute("aria-selected", x === t));
     document.querySelectorAll(".panel").forEach((p) => p.hidden = p.dataset.p !== t.dataset.t);
   }));
+  const api = async (method, path, body, token) => {
+    const res = await fetch(path, { method, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) }, body: body ? JSON.stringify(body) : undefined });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(j.message || "Something went wrong");
+    return j;
+  };
+  $("joinform").onsubmit = async (e) => {
+    e.preventDefault(); $("jerr").textContent = "";
+    try {
+      const r = await api("POST", "/join", { handle: $("h").value, agent: "Claude" });
+      $("jh").textContent = "@" + r.handle; $("jurl").textContent = r.connector_url; $("jrc").textContent = r.recovery_code;
+      $("joined").hidden = false; $("joinform").hidden = true;
+    } catch (x) { $("jerr").textContent = x.message; }
+  };
+  const ago = (t) => !t ? "not used yet" : (Date.now() - t < 90e3 ? "active just now" : "active " + new Date(t).toLocaleDateString());
+  const loadAgents = async () => {
+    const r = await api("GET", "/v1/agents", null, $("rc").value.trim());
+    $("agentlist").innerHTML = "";
+    for (const a of r.agents) {
+      const row = document.createElement("div");
+      row.innerHTML = `<div><b style="font-weight:500"></b> <span></span></div><button class="btn small">Revoke</button>`;
+      row.querySelector("b").textContent = a.label; row.querySelector("span").textContent = ago(a.last_seen_at);
+      row.querySelector("button").onclick = async () => { if (confirm(`Revoke ${a.label}? Its URL stops working immediately.`)) { await api("DELETE", "/v1/agents/" + a.id, null, $("rc").value.trim()); loadAgents(); } };
+      $("agentlist").append(row);
+    }
+    $("managed").hidden = false;
+  };
+  $("manageform").onsubmit = async (e) => { e.preventDefault(); $("merr").textContent = ""; try { await loadAgents(); } catch (x) { $("merr").textContent = x.message; } };
+  $("addform").onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api("POST", "/v1/agents", { label: $("label").value }, $("rc").value.trim());
+      $("al").textContent = r.label; $("aurl").textContent = r.connector_url; $("added").hidden = false; $("label").value = ""; loadAgents();
+    } catch (x) { $("merr").textContent = x.message; }
+  };
   const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
   const step = (fn, ms) => new Promise((r) => setTimeout(() => { fn(); r(); }, reduce ? 0 : ms));
   (async () => {

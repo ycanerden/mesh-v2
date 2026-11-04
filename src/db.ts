@@ -8,30 +8,26 @@ export function defaultDbPath(): string {
 }
 
 const SCHEMA = `
--- A person. Created on first sign-in.
+-- A person. The recovery code is their master credential: it mints new agent
+-- URLs (another app, a lost device) and revokes old ones. Stored hashed.
 CREATE TABLE IF NOT EXISTS accounts (
-  id         TEXT PRIMARY KEY,
-  handle     TEXT NOT NULL UNIQUE,
-  name       TEXT NOT NULL,
-  google_sub TEXT UNIQUE,
-  email      TEXT,
-  created_at INTEGER NOT NULL
+  id            TEXT PRIMARY KEY,
+  handle        TEXT NOT NULL UNIQUE,
+  name          TEXT NOT NULL,
+  recovery_hash TEXT NOT NULL UNIQUE,
+  created_at    INTEGER NOT NULL
 );
 
--- Something that acts for a person: an OAuth-connected app (Claude, ChatGPT,
--- Claude Code) or a bot with an API key. Every message names its agent.
+-- Something that acts for a person: Claude Code, the Claude app, ChatGPT, a
+-- bot. Its key is the secret inside its personal connector URL.
 CREATE TABLE IF NOT EXISTS agents (
-  id               TEXT PRIMARY KEY,
-  account_id       TEXT NOT NULL REFERENCES accounts(id),
-  label            TEXT NOT NULL,
-  kind             TEXT NOT NULL,            -- oauth | key
-  client_id        TEXT,
-  token_hash       TEXT NOT NULL UNIQUE,
-  token_expires_at INTEGER,
-  refresh_hash     TEXT UNIQUE,
-  last_seen_at     INTEGER,
-  created_at       INTEGER NOT NULL,
-  revoked_at       INTEGER
+  id           TEXT PRIMARY KEY,
+  account_id   TEXT NOT NULL REFERENCES accounts(id),
+  label        TEXT NOT NULL,
+  token_hash   TEXT NOT NULL UNIQUE,
+  last_seen_at INTEGER,
+  created_at   INTEGER NOT NULL,
+  revoked_at   INTEGER
 );
 CREATE INDEX IF NOT EXISTS agents_account ON agents(account_id);
 
@@ -101,35 +97,6 @@ CREATE TABLE IF NOT EXISTS votes (
 CREATE TABLE IF NOT EXISTS cursors (
   agent_id TEXT PRIMARY KEY,
   last_seq INTEGER NOT NULL
-);
-
--- OAuth 2.1 for MCP clients: dynamic registration, PKCE codes, browser sessions.
-CREATE TABLE IF NOT EXISTS oauth_clients (
-  client_id     TEXT PRIMARY KEY,
-  client_name   TEXT NOT NULL,
-  redirect_uris TEXT NOT NULL,
-  created_at    INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS oauth_requests (
-  id         TEXT PRIMARY KEY,
-  params     TEXT NOT NULL,
-  expires_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS oauth_codes (
-  code_hash      TEXT PRIMARY KEY,
-  client_id      TEXT NOT NULL,
-  account_id     TEXT NOT NULL,
-  redirect_uri   TEXT NOT NULL,
-  code_challenge TEXT NOT NULL,
-  expires_at     INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS sessions (
-  token_hash TEXT PRIMARY KEY,
-  account_id TEXT,
-  google_sub TEXT,
-  email      TEXT,
-  name       TEXT,
-  expires_at INTEGER NOT NULL
 );
 `;
 

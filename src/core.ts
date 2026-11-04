@@ -18,7 +18,7 @@ export const fail = (status: number, code: string, message: string): never => {
 };
 
 export interface Account { id: string; handle: string; name: string; created_at: number }
-export interface Agent { id: string; account_id: string; label: string; kind: "oauth" | "key"; client_id: string | null; last_seen_at: number | null; created_at: number }
+export interface Agent { id: string; account_id: string; label: string; last_seen_at: number | null; created_at: number }
 export interface Principal { account: Account; agent: Agent }
 
 export interface Message {
@@ -52,7 +52,6 @@ const RESERVED = new Set(["admin", "api", "mesh", "system", "support", "help", "
 const MAX_TEXT = 8000;
 const MAX_DATA = 16_000;
 const MAX_GROUP = 12;
-const ACCESS_TTL = 30 * 86_400_000;
 
 export const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 export const randomId = (prefix: string, bytes = 9) => `${prefix}_${randomBytes(bytes).toString("base64url")}`;
@@ -109,13 +108,16 @@ export class Mesh {
     return h;
   }
 
-  createAccount(input: { handle: unknown; name?: unknown; google_sub?: string | null; email?: string | null }): Account {
+  /** Claim a handle. Returns the first agent's key and the person's recovery code. */
+  join(input: { handle: unknown; name?: unknown; agent?: unknown }) {
     const handle = this.checkHandle(input.handle);
     const name = typeof input.name === "string" && input.name.trim() ? input.name.trim().slice(0, 60) : handle;
+    const recovery = randomId("mesh_rc", 24);
     const id = randomId("acc");
-    this.db.query("INSERT INTO accounts (id, handle, name, google_sub, email, created_at) VALUES (?, ?, ?, ?, ?, ?)")
-      .run(id, handle, name, input.google_sub ?? null, input.email ?? null, Date.now());
-    return this.accountById(id)!;
+    this.db.query("INSERT INTO accounts (id, handle, name, recovery_hash, created_at) VALUES (?, ?, ?, ?, ?)")
+      .run(id, handle, name, sha256(recovery), Date.now());
+    const { key, agent_id } = this.addAgent(id, input.agent);
+    return { handle, name, agent_id, key, recovery_code: recovery };
   }
 
   accountById(id: string) {
@@ -124,14 +126,21 @@ export class Mesh {
   accountByHandle(h: string) {
     return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE handle = ?").get(normalizeHandle(h)) as Account | null;
   }
-  accountByGoogle(sub: string) {
-    return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE google_sub = ?").get(sub) as Account | null;
+  /** The person, by their recovery code. */
+  accountByRecovery(code: string | null | undefined) {
+    if (!code || !code.startsWith("mesh_rc_")) return null;
+    return this.db.query("SELECT id, handle, name, created_at FROM accounts WHERE recovery_hash = ?").get(sha256(code.trim())) as Account | null;
+  }
+  rotateRecovery(accountId: string) {
+    const code = randomId("mesh_rc", 24);
+    this.db.query("UPDATE accounts SET recovery_hash = ? WHERE id = ?").run(sha256(code), accountId);
+    return code;
   }
   private person(h: string): Account {
     return this.accountByHandle(h) ?? fail(404, "unknown_person", `No one on Mesh is called @${normalizeHandle(h)}`);
   }
 
-  // ── Agents & tokens ───────────────────────────────────────────────────────
+  // ── Agents: one per app, each with its own key ───────────────────────────
 
   private uniqueLabel(accountId: string, label: string): string {
     const base = label.trim().slice(0, 40) || "agent";
@@ -140,63 +149,34 @@ export class Mesh {
     for (let i = 2; ; i++) if (!taken.has(`${base} ${i}`)) return `${base} ${i}`;
   }
 
-  private activeAgents(accountId: string) {
-    return (this.db.query("SELECT COUNT(*) AS n FROM agents WHERE account_id = ? AND revoked_at IS NULL").get(accountId) as { n: number }).n;
-  }
-
-  /** An API key for a bot or script. */
-  issueKey(accountId: string, label: unknown) {
-    if (this.activeAgents(accountId) >= 20) fail(409, "too_many_agents", "Revoke an agent before adding another");
+  addAgent(accountId: string, label: unknown) {
+    const active = (this.db.query("SELECT COUNT(*) AS n FROM agents WHERE account_id = ? AND revoked_at IS NULL").get(accountId) as { n: number }).n;
+    if (active >= 20) fail(409, "too_many_agents", "Revoke an agent before adding another");
     const key = randomId("mesh_key", 24);
     const id = randomId("agt");
-    this.db.query("INSERT INTO agents (id, account_id, label, kind, token_hash, created_at) VALUES (?, ?, ?, 'key', ?, ?)")
-      .run(id, accountId, this.uniqueLabel(accountId, typeof label === "string" ? label : "bot"), sha256(key), Date.now());
-    return { agent_id: id, key };
-  }
-
-  /** Tokens for an OAuth client. Re-authorizing the same client keeps the same agent. */
-  issueOAuth(accountId: string, clientId: string, label: string) {
-    const access = randomId("mesh_at", 24);
-    const refresh = randomId("mesh_rt", 24);
-    const existing = this.db.query("SELECT id FROM agents WHERE account_id = ? AND client_id = ? AND revoked_at IS NULL").get(accountId, clientId) as { id: string } | null;
-    if (existing) {
-      this.db.query("UPDATE agents SET token_hash = ?, refresh_hash = ?, token_expires_at = ? WHERE id = ?")
-        .run(sha256(access), sha256(refresh), Date.now() + ACCESS_TTL, existing.id);
-    } else {
-      if (this.activeAgents(accountId) >= 20) fail(409, "too_many_agents", "Revoke an agent before adding another");
-      this.db.query("INSERT INTO agents (id, account_id, label, kind, client_id, token_hash, refresh_hash, token_expires_at, created_at) VALUES (?, ?, ?, 'oauth', ?, ?, ?, ?, ?)")
-        .run(randomId("agt"), accountId, this.uniqueLabel(accountId, label), clientId, sha256(access), sha256(refresh), Date.now() + ACCESS_TTL, Date.now());
-    }
-    return { access_token: access, refresh_token: refresh, expires_in: ACCESS_TTL / 1000 };
-  }
-
-  refreshOAuth(refreshToken: string, clientId: string) {
-    const row = this.db.query("SELECT id, account_id, label FROM agents WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL")
-      .get(sha256(refreshToken), clientId) as { id: string; account_id: string; label: string } | null;
-    return row ? this.issueOAuth(row.account_id, clientId, row.label) : null;
+    const name = this.uniqueLabel(accountId, typeof label === "string" ? label : "agent");
+    this.db.query("INSERT INTO agents (id, account_id, label, token_hash, created_at) VALUES (?, ?, ?, ?, ?)").run(id, accountId, name, sha256(key), Date.now());
+    return { agent_id: id, label: name, key };
   }
 
   authenticate(token: string | null | undefined): Principal | null {
-    if (!token || !token.startsWith("mesh_")) return null;
-    const agent = this.db.query(
-      "SELECT id, account_id, label, kind, client_id, last_seen_at, created_at, token_expires_at FROM agents WHERE token_hash = ? AND revoked_at IS NULL",
-    ).get(sha256(token.trim())) as (Agent & { token_expires_at: number | null }) | null;
-    if (!agent || (agent.token_expires_at && agent.token_expires_at < Date.now())) return null;
+    if (!token || !token.startsWith("mesh_key_")) return null;
+    const agent = this.db.query("SELECT id, account_id, label, last_seen_at, created_at FROM agents WHERE token_hash = ? AND revoked_at IS NULL")
+      .get(sha256(token.trim())) as Agent | null;
+    if (!agent) return null;
     const now = Date.now();
-    if (!agent.last_seen_at || now - agent.last_seen_at > 30_000) {
-      this.db.query("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, agent.id);
-    }
-    const { token_expires_at: _, ...rest } = agent;
-    return { account: this.accountById(agent.account_id)!, agent: rest };
+    if (!agent.last_seen_at || now - agent.last_seen_at > 30_000) this.db.query("UPDATE agents SET last_seen_at = ? WHERE id = ?").run(now, agent.id);
+    return { account: this.accountById(agent.account_id)!, agent };
   }
 
   listAgents(accountId: string) {
-    return this.db.query("SELECT id, label, kind, last_seen_at, created_at FROM agents WHERE account_id = ? AND revoked_at IS NULL ORDER BY created_at")
-      .all(accountId) as { id: string; label: string; kind: string; last_seen_at: number | null; created_at: number }[];
+    return this.db.query("SELECT id, label, last_seen_at, created_at FROM agents WHERE account_id = ? AND revoked_at IS NULL ORDER BY created_at")
+      .all(accountId) as { id: string; label: string; last_seen_at: number | null; created_at: number }[];
   }
 
   revokeAgent(accountId: string, agentId: string) {
-    this.db.query("UPDATE agents SET revoked_at = ? WHERE id = ? AND account_id = ? AND revoked_at IS NULL").run(Date.now(), agentId, accountId);
+    const r = this.db.query("UPDATE agents SET revoked_at = ? WHERE id = ? AND account_id = ? AND revoked_at IS NULL").run(Date.now(), agentId, accountId);
+    if (!r.changes) fail(404, "unknown_agent", "No such agent");
   }
 
   // ── Consent ───────────────────────────────────────────────────────────────
@@ -470,6 +450,13 @@ export class Mesh {
   decide(p: Principal, input: { id?: unknown; decision?: unknown; note?: unknown }) {
     const id = typeof input.id === "string" ? input.id.trim() : "";
     const decision = input.decision;
+    if (id.startsWith("contact:")) {
+      if (decision !== "block" && decision !== "remove") fail(400, "invalid_decision", "For contacts, decision is block or remove");
+      const h = id.slice("contact:".length);
+      if (decision === "block") this.blockContact(p.account.id, h);
+      else this.removeContact(p.account.id, h);
+      return { status: decision === "block" ? "blocked" : "removed", with: normalizeHandle(h) };
+    }
     if (id.startsWith("request:")) {
       if (decision !== "approve" && decision !== "decline" && decision !== "block") fail(400, "invalid_decision", "For requests, decision is approve, decline or block");
       return this.answerRequest(p, id.slice("request:".length), decision as string);

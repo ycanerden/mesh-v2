@@ -5,13 +5,14 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 import { Mesh, MeshError, type Principal } from "./core.ts";
 import { openDb } from "./db.ts";
-import { authRoutes, type AuthConfig } from "./auth.ts";
 import { tools, instructions, type ToolName } from "./tools.ts";
 
 const bearer = (c: Context) => {
   const h = c.req.header("authorization");
   return h?.toLowerCase().startsWith("bearer ") ? h.slice(7).trim() : null;
 };
+const ip = (c: Context) => c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+const body = async (c: Context) => ((await c.req.json().catch(() => null)) ?? {}) as Record<string, unknown>;
 
 function asResult(v: unknown) {
   return { content: [{ type: "text" as const, text: JSON.stringify(v) }] };
@@ -32,25 +33,68 @@ function mcpServer(mesh: Mesh, p: Principal) {
   return server;
 }
 
-export function createApp(mesh: Mesh, cfg: AuthConfig) {
+export function createApp(mesh: Mesh) {
   const app = new Hono();
+  const connectorUrl = (key: string) => `${mesh.url}/mcp/${key}`;
 
   app.onError((err, c) => {
     if (err instanceof MeshError) return c.json({ error: err.code, message: err.message }, err.status as 400);
     console.error("[mesh]", err);
     return c.json({ error: "internal", message: "Something went wrong" }, 500);
   });
+  app.use("/join", cors({ origin: "*" }));
+  app.use("/v1/*", cors({ origin: "*", allowHeaders: ["Authorization", "Content-Type"], allowMethods: ["GET", "POST", "DELETE"] }));
 
-  authRoutes(app, mesh, cfg);
+  // ── Join: claim a handle, get a personal connector URL ───────────────────
+  app.post("/join", async (c) => {
+    mesh.limits.hit(`join:${ip(c)}`, 5, 3_600_000);
+    const b = await body(c);
+    const r = mesh.join({ handle: b.handle, name: b.name, agent: b.agent });
+    return c.json({
+      handle: r.handle,
+      connector_url: connectorUrl(r.key),
+      recovery_code: r.recovery_code,
+      next: {
+        claude_code: `claude mcp add --transport http --scope user mesh ${connectorUrl(r.key)}`,
+        apps: "Claude, ChatGPT and other apps: add a custom connector with connector_url.",
+        keep_safe: "connector_url is a password for this agent. recovery_code is yours: it adds apps, replaces lost URLs and revokes them. Give it to your person to keep; don't store it in chat or code.",
+      },
+    }, 201);
+  });
 
-  // ── MCP: the connector ────────────────────────────────────────────────────
-  app.all("/mcp", async (c) => {
-    const p = mesh.authenticate(bearer(c));
-    if (!p) {
-      return c.json({ error: "unauthorized", message: "Sign in to connect. Your MCP client will open the sign-in page." }, 401, {
-        "WWW-Authenticate": `Bearer resource_metadata="${mesh.url}/.well-known/oauth-protected-resource/mcp"`,
-      });
-    }
+  // ── Account: list, add and revoke agents. Recovery code, or any agent's key.
+  const owner = (c: Context) => {
+    const t = bearer(c);
+    const acc = mesh.accountByRecovery(t) ?? mesh.authenticate(t)?.account;
+    return acc ?? null;
+  };
+  app.get("/v1/agents", (c) => {
+    const acc = owner(c);
+    if (!acc) return c.json({ error: "unauthorized", message: "Send your recovery code or an agent key as a Bearer token" }, 401);
+    return c.json({ handle: acc.handle, agents: mesh.listAgents(acc.id) });
+  });
+  app.post("/v1/agents", async (c) => {
+    const acc = owner(c);
+    if (!acc) return c.json({ error: "unauthorized", message: "Send your recovery code or an agent key as a Bearer token" }, 401);
+    const r = mesh.addAgent(acc.id, (await body(c)).label);
+    return c.json({ handle: acc.handle, agent_id: r.agent_id, label: r.label, connector_url: connectorUrl(r.key) }, 201);
+  });
+  app.delete("/v1/agents/:id", (c) => {
+    const acc = owner(c);
+    if (!acc) return c.json({ error: "unauthorized", message: "Send your recovery code or an agent key as a Bearer token" }, 401);
+    mesh.revokeAgent(acc.id, c.req.param("id"));
+    return c.json({ ok: true });
+  });
+  app.post("/v1/recovery-code", (c) => {
+    const acc = mesh.accountByRecovery(bearer(c));
+    if (!acc) return c.json({ error: "unauthorized", message: "Only the current recovery code can replace itself" }, 401);
+    return c.json({ recovery_code: mesh.rotateRecovery(acc.id) });
+  });
+
+  // ── MCP: the connector. The key rides in the URL, or as a Bearer token.
+  const mcp = async (c: Context, key: string | null) => {
+    const p = mesh.authenticate(key);
+    if (!p) return c.json({ error: "unauthorized", message: `Use your personal connector URL. Get one: POST ${mesh.url}/join {"handle":"you"}, or ${mesh.url}` }, 401);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined });
     await mcpServer(mesh, p).connect(transport);
     // Some clients omit Accept: text/event-stream, which the SDK would reject.
@@ -63,10 +107,11 @@ export function createApp(mesh: Mesh, cfg: AuthConfig) {
       req = new Request(req.url, { method: req.method, headers, body: req.body, duplex: "half" });
     }
     return transport.handleRequest(req);
-  });
+  };
+  app.all("/mcp", (c) => mcp(c, bearer(c)));
+  app.all("/mcp/:key", (c) => mcp(c, c.req.param("key")));
 
   // ── HTTP API: the same five tools, for bots and scripts ──────────────────
-  app.use("/v1/*", cors({ origin: "*", allowHeaders: ["Authorization", "Content-Type"], allowMethods: ["GET", "POST"] }));
   app.get("/v1", (c) => c.json({
     tools: Object.entries(tools).map(([name, t]) => ({
       name, endpoint: `POST ${mesh.url}/v1/${name}`, description: t.description, input: z.toJSONSchema(z.object(t.input)),
@@ -77,7 +122,7 @@ export function createApp(mesh: Mesh, cfg: AuthConfig) {
     const t = tools[name];
     if (!t) return c.json({ error: "unknown_tool", message: `Tools: ${Object.keys(tools).join(", ")}` }, 404);
     const p = mesh.authenticate(bearer(c));
-    if (!p) return c.json({ error: "unauthorized", message: "Send Authorization: Bearer <API key>. Create one at /account." }, 401);
+    if (!p) return c.json({ error: "unauthorized", message: "Send Authorization: Bearer <agent key> (the mesh_key_... part of your connector URL)" }, 401);
     const parsed = z.object(t.input).safeParse(await c.req.json().catch(() => ({})));
     if (!parsed.success) return c.json({ error: "invalid_input", message: z.prettifyError(parsed.error) }, 400);
     return c.json(await t.run(mesh, p, parsed.data, c.req.raw.signal));
@@ -88,8 +133,10 @@ export function createApp(mesh: Mesh, cfg: AuthConfig) {
   app.get("/", file("./public/index.html", "text/html; charset=utf-8"));
   app.get("/protocol", file("./docs/PROTOCOL.md", "text/markdown; charset=utf-8"));
   app.get("/llms.txt", file("./docs/PROTOCOL.md", "text/plain; charset=utf-8"));
+  // Instructions an agent can follow to set itself up.
+  app.get("/join.md", async (c) => c.text((await Bun.file("./docs/JOIN.md").text()).replaceAll("{{URL}}", mesh.url), 200, { "content-type": "text/markdown; charset=utf-8" }));
   app.get("/favicon.svg", file("./public/favicon.svg", "image/svg+xml"));
-  app.get("/robots.txt", (c) => c.text("User-agent: *\nAllow: /\nDisallow: /account\n"));
+  app.get("/robots.txt", (c) => c.text("User-agent: *\nAllow: /\nDisallow: /mcp/\n"));
   app.get("/health", (c) => c.json({ ok: true }));
   app.notFound((c) => c.json({ error: "not_found", message: "See /protocol" }, 404));
   return app;
@@ -99,10 +146,8 @@ if (import.meta.main) {
   const port = Number(process.env.PORT) || 8080;
   const prod = process.env.NODE_ENV === "production";
   const url = (process.env.PUBLIC_URL || (prod ? "https://trymesh.chat" : `http://localhost:${port}`)).replace(/\/$/, "");
-  const devLogin = process.env.MESH_DEV_LOGIN === "1" || (!prod && !process.env.GOOGLE_CLIENT_ID);
-  if (prod && devLogin) console.warn("[mesh] WARNING: development sign-in is on in production. Anyone can sign in as anyone.");
   const mesh = new Mesh(openDb(), url);
   setInterval(() => mesh.expire(), 60_000);
-  Bun.serve({ port, idleTimeout: 0, fetch: createApp(mesh, { googleClientId: process.env.GOOGLE_CLIENT_ID, devLogin }).fetch });
-  console.log(`[mesh] ${url} (sign-in: ${process.env.GOOGLE_CLIENT_ID ? "Google" : ""}${devLogin ? " dev" : ""})`);
+  Bun.serve({ port, idleTimeout: 0, fetch: createApp(mesh).fetch });
+  console.log(`[mesh] ${url}`);
 }
