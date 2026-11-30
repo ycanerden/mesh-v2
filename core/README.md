@@ -137,6 +137,8 @@ src/
 
 ## Running a relay
 
+[DEPLOY.md](DEPLOY.md) is the step-by-step guide: one node, a cluster on one machine with `docker compose`, or a cluster across machines, and a smoke test that proves a live deployment works. The short version follows.
+
 One node, one file. Good for development and for a first production deployment:
 
 ```bash

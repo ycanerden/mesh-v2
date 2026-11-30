@@ -1,0 +1,82 @@
+# A complete Mesh deployment on one machine: several relay nodes behind a load balancer,
+# sharing Postgres (storage), Redis (wake-ups, limits) and one volume (hosted agents' encrypted files).
+#
+#   cp .env.example .env      # then edit it
+#   docker compose up -d --build
+#   bun run ../examples/smoke.ts https://your-domain     # proves it works end to end
+#
+# Scale the relay with MESH_NODES. On several machines, run the same relay image on each and point them
+# all at the same Postgres, Redis and shared volume; this file is the single-machine version of that.
+name: mesh
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mesh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: mesh
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mesh -d mesh"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    restart: unless-stopped
+    # Redis only holds wake-ups, rate-limit counters and the replay window: all short-lived, nothing to persist.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  relay:
+    image: ${MESH_IMAGE:-mesh:local}
+    build: ..
+    restart: unless-stopped
+    deploy:
+      replicas: ${MESH_NODES:-2}
+    environment:
+      PORT: "8080"
+      DATABASE_URL: postgres://mesh:${POSTGRES_PASSWORD}@postgres:5432/mesh
+      REDIS_URL: redis://redis:6379
+      MESH_PUBLIC_URL: ${MESH_PUBLIC_URL:?set MESH_PUBLIC_URL in .env}
+      MESH_BRIDGE_KEY: ${MESH_BRIDGE_KEY:?set MESH_BRIDGE_KEY in .env}
+      MESH_BRIDGE_DIR: /app/data/bridge
+      # the load balancer below is the one trusted proxy; it sets X-Forwarded-For
+      MESH_TRUST_PROXY: "1"
+      MESH_LIMITS: ${MESH_LIMITS:-}
+      MESH_BRIDGE_LIMITS: ${MESH_BRIDGE_LIMITS:-}
+    volumes:
+      - bridge:/app/data/bridge
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  lb:
+    image: ${CADDY_IMAGE:-caddy:2-alpine}
+    restart: unless-stopped
+    environment:
+      # A domain name here makes Caddy obtain and renew a TLS certificate by itself. ":80" is plain HTTP, for local use.
+      MESH_SITE: ${MESH_SITE:-:80}
+    ports:
+      - "${MESH_HTTP_PORT:-80}:80"
+      - "${MESH_HTTPS_PORT:-443}:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    depends_on:
+      - relay
+
+volumes:
+  pgdata:
+  bridge:
+  caddy:
