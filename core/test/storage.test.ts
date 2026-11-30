@@ -69,6 +69,21 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       expect(await s.getAllow("friend", "aaa")).toBe("accepted");
     });
 
+    test("a block racing an invite redemption is never undone by it", async () => {
+      let undone = 0;
+      for (let i = 0; i < 25; i++) {
+        const [inv, who] = ["inviter" + i, "guest" + i];
+        await s.putInvite("race" + i, inv, 1, Date.now() + 60_000);
+        const block = s.transitionAllow(inv, who, { accepted: "blocked", pending: "refused", none: "shunned" });
+        const [redeemed] = await Promise.all(i % 2 ? [s.redeemInvite("race" + i, inv, who, Date.now()), block] : [block.then(() => s.redeemInvite("race" + i, inv, who, Date.now())), block]);
+        const state = await s.getAllow(inv, who);
+        // whichever came first, the inviter's row ends as a block
+        if (state !== "blocked" && state !== "shunned") undone++;
+        void redeemed;
+      }
+      expect(undone).toBe(0);
+    });
+
     test("mailbox: ordered, idempotent, capped, acknowledged by id", async () => {
       expect([...(await s.enqueue([env("rcp", "aaa", "m1"), env("rcp", "aaa", "m2"), env("rcp", "bbb", "m1")], 10))]).toEqual([]);
       await s.enqueue([env("rcp", "aaa", "m1")], 10); // duplicate id from the same sender
@@ -94,11 +109,11 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       const g = { id: "g_" + "1".repeat(32), name: "team", nonce: "n", created_by: "aaa", creator_sign_pub: "S-aaa", created_at: 5 };
       await s.createGroup(g);
       expect(await s.getGroup(g.id)).toEqual(g);
-      expect(await s.addMember(g.id, "aaa", null, 3)).toBe(true);
+      expect(await s.addMember(g.id, "aaa", null, 3)).toBe("ok");
       const entry = (h: string) => ({ handle: h, sign_pub: "S-" + h, added_by: "aaa", ts: 7, sig: "sig-" + h });
       // concurrent admissions never overshoot the cap
       const results = await Promise.all(["bbb", "ccc", "ddd", "eee"].map((h) => s.addMember(g.id, h, entry(h), 3)));
-      expect(results.filter(Boolean)).toHaveLength(2);
+      expect(results.filter((r) => r === "ok")).toHaveLength(2);
       expect((await s.groupMembers(g.id)).length).toBe(3);
       expect(await s.roster(g.id)).toHaveLength(2);
       expect((await s.roster(g.id))[0]).toMatchObject({ added_by: "aaa", ts: 7 });
@@ -121,19 +136,40 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       const entry = { handle: "bbb", sign_pub: "S-bbb", added_by: "aaa", ts: 7, sig: "sig" };
       // cycling the same identity in and out adds nothing: its first admission still proves it
       for (let i = 0; i < 20; i++) {
-        expect(await s.addMember(g.id, "bbb", { ...entry, ts: 7 + i }, 2)).toBe(true);
+        expect(await s.addMember(g.id, "bbb", { ...entry, ts: 7 + i }, 2)).toBe("ok");
         await s.removeMember(g.id, "bbb");
       }
       expect(await s.roster(g.id)).toHaveLength(1);
       // distinct identities are what is bounded: 2 x maxSize ever admitted
       let admitted = 1;
       for (let i = 0; i < 10; i++) {
-        if (await s.addMember(g.id, "sock" + i, { ...entry, handle: "sock" + i, sign_pub: "S-sock" + i }, 2)) admitted++;
+        if ((await s.addMember(g.id, "sock" + i, { ...entry, handle: "sock" + i, sign_pub: "S-sock" + i }, 2)) === "ok") admitted++;
         await s.removeMember(g.id, "sock" + i);
       }
       expect(admitted).toBe(4);
       expect(await s.roster(g.id)).toHaveLength(4);
-      expect(await s.addMember(g.id, "bbb", entry, 2)).toBe(true); // someone already in the log can still come back
+      expect(await s.addMember(g.id, "bbb", entry, 2)).toBe("ok"); // someone already in the log can still come back
+    });
+
+    test("caps are enforced in the same step as the write, so a parallel burst cannot pass them", async () => {
+      // 40 different agents are asked by one requester at once, with room for 5 open requests
+      const burst = await Promise.all(Array.from({ length: 40 }, (_, i) => s.transitionAllow("cap-target" + i, "greedy", { none: "pending" }, null, 5)));
+      expect(burst.filter((r) => r === "pending")).toHaveLength(5);
+      expect(burst.filter((r) => r === "capped")).toHaveLength(35);
+      expect(await s.countRequestsBy("greedy")).toBe(5);
+      // re-asking someone already asked is not a new request, so it is not capped
+      expect(await s.transitionAllow("cap-target" + burst.indexOf("pending"), "greedy", { none: "pending", pending: "pending" }, "again", 5)).toBe("pending");
+
+      // one agent is added to 12 groups at once, with an allowance of 3
+      const ids = Array.from({ length: 12 }, (_, i) => "g_" + i.toString(16).padStart(2, "0").repeat(16));
+      for (const id of ids) {
+        await s.createGroup({ id, name: "x", nonce: "n", created_by: "owner", creator_sign_pub: "S", created_at: 1 });
+        await s.addMember(id, "owner" + id, null, 10);
+      }
+      const adds = await Promise.all(ids.map((id) => s.addMember(id, "popular", { handle: "popular", sign_pub: "S-p", added_by: "owner", ts: 1, sig: "s" }, 10, 3)));
+      expect(adds.filter((r) => r === "ok")).toHaveLength(3);
+      expect(adds.filter((r) => r === "too_many_groups")).toHaveLength(9);
+      expect((await s.groupsOf("popular")).length).toBe(3);
     });
 
     test("consent transitions are atomic and depend on the current state", async () => {

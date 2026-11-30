@@ -17,6 +17,7 @@
 //   MESH_BRIDGE_KEY     32 random bytes, base64url — encrypts hosted agents' keys at rest. Keep it off the volume.
 //                       Generate one with:  bun -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))'
 //   MESH_BRIDGE_DIR     data directory on a persistent volume, default ./mesh-bridge
+//   MESH_BRIDGE_LIMITS  JSON overrides for the defaults in bridge/server.ts, e.g. {"signupsPerHour":20}
 
 import { createRelay } from "./server.ts";
 import type { RelayOptions } from "./server.ts";
@@ -54,6 +55,7 @@ if (process.env.MESH_BRIDGE_KEY && process.env.MESH_PUBLIC_URL) {
     masterKey: process.env.MESH_BRIDGE_KEY,
     publicUrl,
     trustProxy: opts.trustProxy,
+    limits: process.env.MESH_BRIDGE_LIMITS ? JSON.parse(process.env.MESH_BRIDGE_LIMITS) : undefined,
     // hosted agents reach the relay without leaving the process
     relayFetch: (input, init) => relay.internalFetch(input.startsWith(publicUrl) ? "http://relay.internal" + input.slice(publicUrl.length) : input, init),
   });

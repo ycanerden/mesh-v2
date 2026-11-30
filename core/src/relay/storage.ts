@@ -27,6 +27,8 @@ import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
  */
 export type AllowState = "accepted" | "pending" | "blocked" | "refused" | "shunned";
 
+export type AddMemberResult = "ok" | "group_full" | "too_many_groups";
+
 /** What a state (or the absence of a row) should become. States not listed are left alone. */
 export type AllowTransition = Partial<Record<AllowState | "none", AllowState | "delete">>;
 
@@ -78,8 +80,12 @@ export interface Storage {
    * (null if there is no row). Every change to a row that depends on what the row currently says goes through
    * here: a read followed by a separate write would let, say, a block that lands in between be overwritten.
    * `note` is stored when given.
+   *
+   * With `requestCap`, a change that would give PEER one more open request (a row going from nothing or shunned to
+   * pending or refused) is refused with "capped" when PEER already has that many — checked in the same atomic
+   * step, so a burst of parallel requests cannot slip past the cap.
    */
-  transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null): Promise<AllowState | null>;
+  transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null, requestCap?: number): Promise<AllowState | null | "capped">;
   deleteAllow(owner: string, peer: string): Promise<void>;
   listAllow(owner: string): Promise<AllowRow[]>;
   /** requests waiting on `owner` to decide */
@@ -114,8 +120,11 @@ export interface Storage {
    * entry in the log is re-admitted without a new one — the old signature still proves it — so cycling a member
    * in and out costs nothing. false if the group is at `maxSize`, or 2 x `maxSize` distinct identities have ever
    * been admitted: the log is downloaded and verified by every member, so it cannot be unbounded.
+   *
+   * With `maxGroups`, admission is refused with "too_many_groups" when the member is already in that many — again
+   * counted and written in one atomic step.
    */
-  addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number): Promise<boolean>;
+  addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number, maxGroups?: number): Promise<AddMemberResult>;
   /** The append-only admission log, oldest first. Entries outlive membership so later chains stay verifiable. */
   roster(id: string): Promise<RosterEntry[]>;
   /** Removes the member; deletes the group when it becomes empty. */

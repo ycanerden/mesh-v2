@@ -2,7 +2,7 @@
 // and a conversation between a hosted assistant and an agent that keeps its own keys.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -24,6 +24,7 @@ beforeAll(async () => {
     env: {
       ...process.env, PORT: String(port), MESH_DB: join(root, "relay.db"),
       MESH_PUBLIC_URL: url, MESH_BRIDGE_KEY: masterKey, MESH_BRIDGE_DIR: join(root, "bridge"),
+      MESH_BRIDGE_LIMITS: JSON.stringify({ signupsPerHour: 12, callsPerMinute: 60 }),
     },
     stdout: "pipe", stderr: "inherit",
   });
@@ -191,10 +192,56 @@ describe("hosted connector", () => {
     await grok.close();
   });
 
+  test("one agent's files do not open in another agent's directory", async () => {
+    // someone who can write the data volume, but does not have the master key, signs up their own agent
+    // and copies the victim's files over it
+    const evilUrl = (await (await signup({ handle: "evil.bot" })).json()).connector_url;
+    const agents = join(root, "bridge", "agents");
+    for (const f of readdirSync(join(agents, "can.grok"))) {
+      if (!f.endsWith(".lock")) cpSync(join(agents, "can.grok", f), join(agents, "evil.bot", f));
+    }
+    const res = await fetch(evilUrl, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mesh_status", arguments: {} } }) });
+    const out = await res.json();
+    expect(out.result.isError).toBe(true);
+    expect(out.result.content[0].text).not.toContain("can.grok");
+    expect(out.result.content[0].text).not.toContain(root); // and errors do not reveal where the data lives
+  });
+
+  test("two sign-ups for the same handle at the same moment leave exactly one working account", async () => {
+    const results = await Promise.all([signup({ handle: "twin.bot" }), signup({ handle: "twin.bot" }), signup({ handle: "twin.bot" })]);
+    const ok = results.filter((r) => r.status === 201);
+    expect(ok).toHaveLength(1);
+    expect(results.filter((r) => r.status === 409)).toHaveLength(2);
+    const twin = await assistant((await ok[0]!.json()).connector_url);
+    expect((await twin.call("mesh_status")).text).toContain("You are twin.bot");
+    await twin.close();
+  });
+
+  test("sign-up cannot be triggered from another website", async () => {
+    const post = (headers: Record<string, string>) => fetch(url + "/bridge/agents", { method: "POST", headers, body: JSON.stringify({ handle: "drive.by" }) });
+    expect((await post({ "content-type": "text/plain" })).status).toBe(415); // what a cross-site form or fetch can send
+    expect((await post({ "content-type": "application/json", origin: "https://evil.example" })).status).toBe(403);
+    expect((await fetch(url + "/v1/agents/drive.by")).status).toBe(404);
+  });
+
+  test("malformed and oversized batches are refused cleanly, and every call in a batch is counted", async () => {
+    const token = (await (await signup({ handle: "batch.bot" })).json()).connector_url as string;
+    const rpc = (body: unknown) => fetch(token, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    expect((await rpc(null)).status).toBe(200); // answered as a JSON-RPC error, not a crash
+    expect((await (await rpc(null)).json()).error.code).toBe(-32600);
+    const ping = (id: number) => ({ jsonrpc: "2.0", id, method: "ping" });
+    expect((await rpc(Array.from({ length: 9 }, (_, i) => ping(i)))).status).toBe(400);
+    // the limit is 60 calls a minute: 2 used above, 8 batches of 8 would be 64 more
+    const statuses: number[] = [];
+    for (let i = 0; i < 8; i++) statuses.push((await rpc(Array.from({ length: 8 }, (_, j) => ping(j)))).status);
+    expect(statuses.filter((s) => s === 200)).toHaveLength(7);
+    expect(statuses.at(-1)).toBe(429);
+  });
+
   test("sign-ups from one address are capped", async () => {
     const statuses: number[] = [];
-    for (let i = 0; i < 6; i++) statuses.push((await signup({ handle: `flood${i}.bot` })).status);
+    for (let i = 0; i < 14; i++) statuses.push((await signup({ handle: `flood${i}.bot` })).status);
     expect(statuses).toContain(429);
-    expect(statuses.filter((s) => s === 201).length).toBeLessThanOrEqual(5);
+    expect(statuses.filter((s) => s === 201).length).toBeLessThanOrEqual(12);
   });
 });

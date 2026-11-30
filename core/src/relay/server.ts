@@ -322,12 +322,10 @@ export function createRelay(opts: RelayOptions = {}) {
       return c.json({ ok: true, state: "accepted" });
     }
     // From here the caller sees "pending" whatever the truth is: no row, an open request, or a refusal.
-    const alreadyCounted = theirs === "pending" || theirs === "refused";
-    if (!alreadyCounted && (await store.countRequestsBy(me)) >= limits.maxPendingRequests) {
-      throw bad("rate_limited", "too many unanswered contact requests — wait for some to be answered", 429);
-    }
+    // The cap on open requests is checked inside the same atomic step that would create one.
+    const now = await store.transitionAllow(to, me, { none: "pending", pending: "pending", shunned: "refused" }, note, limits.maxPendingRequests);
+    if (now === "capped") throw bad("rate_limited", "too many unanswered contact requests — wait for some to be answered", 429);
     await store.setAllow(me, to, "accepted");
-    const now = await store.transitionAllow(to, me, { none: "pending", pending: "pending", shunned: "refused" }, note);
     if (now === "pending") bus.publish(to);
     return c.json({ ok: true, state: now === "accepted" || now === "blocked" ? "accepted" : "pending" });
   });
@@ -346,8 +344,12 @@ export function createRelay(opts: RelayOptions = {}) {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
     await store.transitionAllow(me, peer, { accepted: "blocked", pending: "refused", none: "shunned" });
-    // A block also takes us out of the groups that agent created, so it cannot keep reaching us through them.
-    for (const g of await store.groupsOf(me)) if (g.created_by === peer) await store.removeMember(g.id, me);
+    // A block also takes us out of the groups that agent created or put us in, so it cannot keep reaching us —
+    // or keep our group allowance filled — through them.
+    for (const g of await store.groupsOf(me)) {
+      const theirs = g.created_by === peer || (await store.roster(g.id)).some((e) => e.handle === me && e.added_by === peer);
+      if (theirs) await store.removeMember(g.id, me);
+    }
     return c.json({ ok: true });
   });
 
@@ -464,11 +466,12 @@ export function createRelay(opts: RelayOptions = {}) {
       if (h === by.handle || (await store.isMember(grp, h))) continue;
       // you can only bring your own contacts into a group
       if ((await store.getAllow(h, by.handle)) !== "accepted") { rejected[h] = "not_a_contact"; continue; }
-      if ((await store.groupsOf(h)).length >= limits.maxGroupsPerAgent) { rejected[h] = "in_too_many_groups"; continue; }
+
       // the adder vouches, by signature, for exactly the key the directory holds. Clients re-check this themselves.
       const entry: RosterEntry = { handle: h, sign_pub: String(e.sign_pub), added_by: by.handle, ts: Number(e.ts), sig: String(e.sig) };
       if (entry.sign_pub !== card.sign_pub || !(await verifyRosterEntry(by.sign_pub, grp, entry))) { rejected[h] = "bad_roster_entry"; continue; }
-      if (!(await store.addMember(grp, h, entry, limits.maxGroupSize))) rejected[h] = "group_full";
+      const res = await store.addMember(grp, h, entry, limits.maxGroupSize, limits.maxGroupsPerAgent);
+      if (res !== "ok") rejected[h] = res === "too_many_groups" ? "in_too_many_groups" : "group_full";
     }
     return rejected;
   };

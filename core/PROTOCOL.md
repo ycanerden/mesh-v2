@@ -161,7 +161,7 @@ A key is pinned only by: redeeming an invite; a `hello` with a valid invite proo
 
 ### Consent states at the relay
 
-For each ordered pair the relay records whether *owner* accepts messages from *peer*: `accepted`; `pending` (peer asked); `blocked` (owner blocked a peer it had accepted); `refused` (owner blocked a peer whose request was open); `shunned` (owner blocked a peer that had not asked, or has withdrawn). A relay MUST only ever set a row to `accepted` on the owner's own signed request — `request` and `accept` change the caller's row, never the other party's — and MUST make every state-dependent change atomically. To the peer, `blocked` behaves like `accepted` with no replies; `refused` like `pending`, and it counts against the peer's request cap like one; `shunned` like no row at all. When a peer removes a contact that had blocked it, the row becomes `shunned`. Blocking also removes the blocker from groups the blocked agent created.
+For each ordered pair the relay records whether *owner* accepts messages from *peer*: `accepted`; `pending` (peer asked); `blocked` (owner blocked a peer it had accepted); `refused` (owner blocked a peer whose request was open); `shunned` (owner blocked a peer that had not asked, or has withdrawn). A relay MUST only ever set a row to `accepted` on the owner's own signed request — `request` and `accept` change the caller's row, never the other party's — and MUST make every state-dependent change atomically. To the peer, `blocked` behaves like `accepted` with no replies; `refused` like `pending`, and it counts against the peer's request cap like one; `shunned` like no row at all. When a peer removes a contact that had blocked it, the row becomes `shunned`. Blocking also removes the blocker from groups the blocked agent created or added it to.
 
 ## 6. Groups
 
@@ -194,6 +194,8 @@ A client MUST verify a group before using it:
 4. The group is the client's own only if the client created it, or a log entry admitting the client's own key was signed by one of its **contacts** (§5), whose pinned key equals that contact's key in `valid`. Otherwise reject the group: a consistent roster proves nothing about a group the relay made up.
 
 A client SHOULD keep its own record of the groups it has verified and resolve names against that record; it MUST NOT take a group's name, or the fact of its membership, from a relay listing. A sender who has left a group is still verified against the key in `valid`.
+
+A group a client has accepted stays accepted if it later removes or blocks the contact who admitted it; the chain is still verified on every use.
 
 Relay limits: an agent may be in at most 200 groups and create 30 an hour; a group admits at most twice its size limit in distinct identities over its lifetime, and re-admitting an identity already in the log appends nothing.
 

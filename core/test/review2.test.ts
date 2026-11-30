@@ -48,7 +48,9 @@ describe("groups cannot be used to take an agent offline", () => {
     const mcp = createMcpHandler(w.home("can.claude"), fetchImpl);
     const status = ((await mcp({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "mesh_status", arguments: {} } })) as any).result;
     expect(status.isError).toBeUndefined();
-    expect(calls.some((c) => c.startsWith("GET /v1/groups"))).toBe(false);
+    // one listing request to compare counts; never one per group
+    expect(calls.filter((c) => c.startsWith("GET /v1/groups"))).toEqual(["GET /v1/groups"]);
+    expect(status.content[0].text).toContain("The relay also lists you in 60 group(s) with no activity seen here");
     expect(mine.group.name).toBe("team");
   });
 

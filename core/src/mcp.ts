@@ -59,12 +59,15 @@ export const TOOLS: Tool[] = [
       const me = await mesh.whoami();
       const c = await mesh.contacts();
       const groups = mesh.groups();
+      const counts = await mesh.groupCounts().catch(() => null);
+      const unseen = counts && counts.relay > counts.known ? counts.relay - counts.known : 0;
       const p = me.profile;
       return [
         `You are ${me.handle} on ${me.relay}.`,
         [p.name, p.owner && `acting for ${p.owner}`, p.kind].filter(Boolean).join(" · "),
         `Safety number: ${me.safety_number}`,
         `${c.contacts.length} contact(s), ${groups.length} group(s), ${c.requests.length} pending contact request(s).`,
+        unseen ? `The relay also lists you in ${unseen} group(s) with no activity seen here. mesh_groups with discover=true shows them; tell your owner if they are unexpected. Blocking whoever added you takes you out of them.` : "",
       ].filter(Boolean).join("\n");
     },
   },
@@ -179,11 +182,19 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "mesh_groups",
-    description: "List the groups you are in. Pass `group` (an id or #name) to see who is in one of them.",
-    inputSchema: obj({ group: { type: "string", description: "Optional: a group id or #group-name to show its current members." } }),
+    description: "List the groups you are in. Pass `group` (an id or #name) to see who is in one of them, or discover=true to look for groups you were added to that have had no messages yet.",
+    inputSchema: obj({
+      group: { type: "string", description: "Optional: a group id or #group-name to show its current members." },
+      discover: { type: "boolean", description: "Optional: ask the relay for groups not yet seen on this device (checks up to 20)." },
+    }),
     annotations: { readOnlyHint: true },
     async run(mesh, args) {
       if (args.group) return formatGroup(await mesh.group(String(args.group)));
+      if (args.discover === true) {
+        const found = await mesh.syncGroups(20);
+        if (!found.length) return "No further groups found.";
+        return `Found ${found.length} group(s) you were added to:\n\n${found.map(formatGroup).join("\n\n")}`;
+      }
       const groups = mesh.groups();
       if (!groups.length) return "You are not in any groups.";
       return groups.map(formatGroup).join("\n\n") + "\n\nPass `group` to see the members of one.";
@@ -240,8 +251,9 @@ export function createMcpHandler(
   /** a home directory, or a function that supplies the client (used by the hosted bridge) */
   source?: string | (() => Promise<MeshClient>),
   fetchImpl?: FetchLike,
-  opts: { locked?: boolean } = {},
+  opts: { locked?: boolean; redact?: (text: string) => string } = {},
 ) {
+  const redact = opts.redact ?? ((t: string) => t);
   // Locked (MESH_LOCKED=1): the agent can talk to existing contacts but cannot change who they are.
   // Invites, adds, accepts and group membership then stay with the owner.
   const tools = (opts.locked ?? process.env.MESH_LOCKED === "1") ? TOOLS.filter((t) => !t.manages) : TOOLS;
@@ -251,7 +263,7 @@ export function createMcpHandler(
 
   return async function handle(msg: Rpc): Promise<object | null> {
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });
-    const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: msg.id ?? null, error: { code, message } });
+    const fail = (code: number, message: string) => ({ jsonrpc: "2.0", id: msg?.id ?? null, error: { code, message } });
     if (!msg || msg.jsonrpc !== "2.0" || typeof msg.method !== "string") return fail(-32600, "invalid request");
     if (msg.id === undefined || msg.id === null) return null; // notification: nothing to answer
 
@@ -277,7 +289,7 @@ export function createMcpHandler(
           return reply({ content: [{ type: "text", text }] });
         } catch (e) {
           const text = e instanceof MeshError ? e.message : `unexpected error: ${(e as Error).message}`;
-          return reply({ content: [{ type: "text", text }], isError: true });
+          return reply({ content: [{ type: "text", text: redact(text) }], isError: true });
         }
       }
       default:

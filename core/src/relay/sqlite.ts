@@ -2,7 +2,7 @@
 
 import { Database } from "bun:sqlite";
 import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
-import type { AllowRow, AllowState, AllowTransition, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
+import type { AddMemberResult, AllowRow, AllowState, AllowTransition, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
 
 type AgentRow = { handle: string; sign_pub: string; box_pub: string; profile: string; card_ts: number; card_sig: string };
 
@@ -123,6 +123,7 @@ export class SqliteStorage implements Storage {
          WHERE invites.handle = excluded.handle`,
       ),
       logCount: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM group_log WHERE grp = ?"),
+      membershipCount: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM group_members WHERE handle = ?"),
       invite: db.query<{ handle: string; max_uses: number; uses: number; expires_at: number }, [string]>("SELECT * FROM invites WHERE token_id = ?"),
       useInvite: db.query("UPDATE invites SET uses = uses + 1 WHERE token_id = ?"),
       mailboxSize: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM mailbox WHERE rcpt = ?"),
@@ -195,11 +196,13 @@ export class SqliteStorage implements Storage {
     this.q.setAllow.run(owner, peer, state, note, Date.now());
   }
 
-  async transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null) {
-    return this.db.transaction((): AllowState | null => {
+  async transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null, requestCap?: number) {
+    return this.db.transaction((): AllowState | null | "capped" => {
       const current = this.q.allow.get(owner, peer)?.state ?? null;
       const next = change[current ?? "none"];
       if (next === undefined) return current;
+      const counted = (st: string | null) => st === "pending" || st === "refused";
+      if (requestCap !== undefined && counted(next) && !counted(current) && this.q.requestsBy.get(peer)!.n >= requestCap) return "capped";
       if (next === "delete") {
         this.q.delAllow.run(owner, peer);
         return null;
@@ -294,15 +297,16 @@ export class SqliteStorage implements Storage {
     return !!this.q.isMember.get(id, handle);
   }
 
-  async addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number) {
-    return this.db.transaction(() => {
-      if (this.q.isMember.get(id, handle)) return true;
-      if (this.q.memberCount.get(id)!.n >= maxSize) return false;
+  async addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number, maxGroups?: number) {
+    return this.db.transaction((): AddMemberResult => {
+      if (this.q.isMember.get(id, handle)) return "ok";
+      if (this.q.memberCount.get(id)!.n >= maxSize) return "group_full";
+      if (maxGroups !== undefined && this.q.membershipCount.get(handle)!.n >= maxGroups) return "too_many_groups";
       const fresh = entry && !this.q.logged.get(id, entry.handle, entry.sign_pub);
-      if (fresh && this.q.logCount.get(id)!.n >= maxSize * 2) return false;
+      if (fresh && this.q.logCount.get(id)!.n >= maxSize * 2) return "group_full";
       this.q.addMember.run(id, handle, Date.now());
       if (fresh) this.q.logEntry.run(id, entry.handle, entry.sign_pub, entry.added_by, entry.ts, entry.sig);
-      return true;
+      return "ok";
     })();
   }
 

@@ -18,6 +18,7 @@ import { Database } from "bun:sqlite";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { getConnInfo } from "hono/bun";
+import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { MeshClient, MeshError } from "../client.ts";
@@ -86,6 +87,10 @@ export function createBridge(opts: BridgeOptions) {
   };
 
   const home = (handle: string) => join(opts.dataDir, "agents", handle);
+  // Every agent's files are encrypted under its own key, derived from the master key and its handle, and carry
+  // the handle as authenticated data. Files copied from one agent's directory into another's do not decrypt.
+  const agentKey = (handle: string) => new Uint8Array(createHmac("sha256", key).update("mesh-bridge-agent-v1\n" + handle).digest());
+  const redact = (text: string) => text.split(opts.dataDir).join("<bridge data>");
   const tokenHash = async (token: string) => b64u(await sha256("mesh-bridge-token-v1\n" + token));
   const newToken = () => b64u(crypto.getRandomValues(new Uint8Array(32)));
 
@@ -95,7 +100,17 @@ export function createBridge(opts: BridgeOptions) {
     const id = handle + (locked ? ":locked" : "");
     let h = cache.get(id);
     if (h) cache.delete(id);
-    else h = createMcpHandler(async () => MeshClient.load(home(handle), relayFetch, key), undefined, { locked });
+    else {
+      h = createMcpHandler(
+        async () => {
+          const client = MeshClient.load(home(handle), relayFetch, agentKey(handle), handle);
+          if (client.handle !== handle) throw new MeshError("unavailable", "this agent's data does not belong to it");
+          return client;
+        },
+        undefined,
+        { locked, redact },
+      );
+    }
     cache.set(id, h);
     if (cache.size > limits.maxCached) cache.delete(cache.keys().next().value!);
     return h;
@@ -126,6 +141,11 @@ export function createBridge(opts: BridgeOptions) {
   app.get("/connect", (c) => c.html(connectPage(publicUrl)));
 
   app.post("/bridge/agents", async (c) => {
+    // Only a deliberate JSON request counts. A page on another site can make a visitor's browser send a form or
+    // plain-text POST without asking; it cannot send application/json cross-origin, and we answer no preflight.
+    if (!/^application\/json\b/i.test(c.req.header("content-type") ?? "")) return fail(c, 415, "bad_content_type", "send application/json");
+    const origin = c.req.header("origin");
+    if (origin && origin !== new URL(publicUrl).origin) return fail(c, 403, "forbidden", "sign up from this server's own page");
     const raw = await c.req.text();
     if (raw.length > 4096) return fail(c, 413, "too_large", "request too large");
     let body: Record<string, unknown>;
@@ -149,11 +169,12 @@ export function createBridge(opts: BridgeOptions) {
         handle,
         profile: { name: str(body.name), owner: str(body.owner), kind: str(body.kind), via: "bridge" },
         fetch: relayFetch,
-        storeKey: key,
+        storeKey: agentKey(handle),
+        storeScope: handle,
       });
     } catch (e) {
       if (e instanceof MeshError && e.code === "exists") return fail(c, 409, "handle_taken", "that handle is already registered");
-      if (e instanceof MeshError) return fail(c, e.status >= 400 ? e.status : 502, e.code, e.message);
+      if (e instanceof MeshError) return fail(c, e.status >= 400 ? e.status : 502, e.code, redact(e.message));
       throw e;
     }
     try {
@@ -199,7 +220,6 @@ export function createBridge(opts: BridgeOptions) {
     if (account === "limited") return rpcError(429, -32000, "too many attempts");
     if (!account) return rpcError(401, -32001, "unknown connector URL — it may have been rotated");
     if (!existsSync(home(account.handle))) return rpcError(500, -32000, "this agent's data is missing");
-    if (!(await limiter.hit("bridge:calls:" + account.handle, limits.callsPerMinute, 60_000))) return rpcError(429, -32000, "this connector is making too many calls");
 
     if (Number(c.req.header("content-length") ?? 0) > MAX_BODY) return rpcError(413, -32600, "request too large");
     const raw = await c.req.text();
@@ -210,8 +230,11 @@ export function createBridge(opts: BridgeOptions) {
     } catch {
       return rpcError(400, -32700, "parse error");
     }
+    const batch = Array.isArray(msg) ? msg : [msg];
+    if (batch.length > 8) return rpcError(400, -32600, "at most 8 messages in one batch");
+    // every message in a batch is a call, and is counted as one
+    if (!(await limiter.hit("bridge:calls:" + account.handle, limits.callsPerMinute, 60_000, batch.length))) return rpcError(429, -32000, "this connector is making too many calls");
     const handle = handlerFor(account.handle, account.locked === 1);
-    const batch = Array.isArray(msg) ? msg.slice(0, 32) : [msg];
     const replies = (await Promise.all(batch.map((m) => handle(m as any)))).filter((r) => r !== null);
     if (replies.length === 0) return c.body(null, 202); // notifications only
     return json(c, 200, Array.isArray(msg) ? replies : replies[0]);

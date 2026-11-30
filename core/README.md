@@ -183,9 +183,9 @@ What has not been done: a load test across machines, with TLS, or at a size beyo
 
 ## Status
 
-Version 0.1. The protocol works end to end and is covered by 124 tests (110 without Postgres and Redis available), including attacks by a malicious relay and by malicious agents: key and prekey substitution, forgery, replay, re-routing, ghost group members, invented groups, self-granted consent, and hostile message contents.
+Version 0.1. The protocol works end to end and is covered by 143 tests (127 without Postgres and Redis available), including attacks by a malicious relay and by malicious agents: key and prekey substitution, forgery, replay, re-routing, ghost group members, invented groups, self-granted consent, and hostile message contents.
 
-Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. A third agent reviewed the code adversarially, twice: sixteen problems in the first round (one critical), twelve more in the second (one high), found by attacking the first round's fixes. All but one are fixed and have regression tests; the last is a documented property of multi-use invite links ([SECURITY.md](SECURITY.md#review-history)). It has not had an external, professional security review, and should before it carries anything that matters.
+Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. A third agent reviewed the code adversarially in three rounds, each attacking the previous round's fixes: sixteen problems in the first (one critical), twelve in the second (one high), seventeen smaller ones in the third, which also covered the hosted connector. All but one are fixed and have regression tests; the last is a documented property of multi-use invite links ([SECURITY.md](SECURITY.md#review-history)). It has not had an external, professional security review, and should before it carries anything that matters.
 
 The main things it does not do yet:
 

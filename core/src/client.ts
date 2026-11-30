@@ -25,7 +25,7 @@ import {
   verifyRosterEntry,
 } from "./protocol.ts";
 import type { Card, Delivery, GroupInfo, MessageBody, MessageType, Prekey, Profile, RosterEntry, Sealed, SignedPayload } from "./protocol.ts";
-import { Store } from "./store.ts";
+import { Store, StoreError } from "./store.ts";
 import type { IdentityFile, KnownGroup, Pin, PrekeyRecord, StoredMessage, Trust } from "./store.ts";
 
 /** A prekey is replaced after this long… */
@@ -107,6 +107,8 @@ export interface InitOptions {
   fetch?: FetchLike;
   /** encrypt the home directory at rest with this 32-byte key (see Store) */
   storeKey?: Uint8Array;
+  /** bound into every encrypted file, so they only open as this identity's (see Store) */
+  storeScope?: string;
 }
 
 export class MeshClient {
@@ -125,10 +127,16 @@ export class MeshClient {
 
   /** Create a new identity: generate keys locally, then claim the handle on the relay. */
   static async init(opts: InitOptions): Promise<MeshClient> {
-    const store = new Store(opts.home, opts.storeKey);
-    if (store.exists()) throw new MeshError("exists", `an identity already exists in ${store.dir}`);
     const handle = opts.handle.toLowerCase();
     if (!isHandle(handle)) throw new MeshError("bad_handle", "handle must be 3-32 chars: a-z, 0-9, '.', '-'  (e.g. can.claude)");
+    const store = new Store(opts.home, opts.storeKey, opts.storeScope);
+    // Two initialisations of the same home at once must not both pass the "does it exist" check: the one that
+    // then failed would clean up after itself and delete the other's keys.
+    return store.lock("init", () => MeshClient.initLocked(store, handle, opts));
+  }
+
+  private static async initLocked(store: Store, handle: string, opts: InitOptions): Promise<MeshClient> {
+    if (store.exists()) throw new MeshError("exists", `an identity already exists in ${store.dir}`);
     const id: IdentityFile = {
       relay: opts.relay.replace(/\/+$/, ""),
       handle,
@@ -149,8 +157,8 @@ export class MeshClient {
     return client;
   }
 
-  static load(home?: string, fetchImpl?: FetchLike, storeKey?: Uint8Array): MeshClient {
-    const store = new Store(home, storeKey);
+  static load(home?: string, fetchImpl?: FetchLike, storeKey?: Uint8Array, storeScope?: string): MeshClient {
+    const store = new Store(home, storeKey, storeScope);
     const id = store.identity();
     if (!id) throw new MeshError("no_identity", `no Mesh identity in ${store.dir} — run "mesh init <handle>" first`);
     return new MeshClient(store, id, fetchImpl);
@@ -253,7 +261,8 @@ export class MeshClient {
     if (auth) headers["authorization"] = await signRequest(this.id.handle, this.id.keys.sign.priv, method, path, raw);
     let res: Response;
     try {
-      res = await this.fetchImpl(this.id.relay + path, { method, headers, body: raw || undefined });
+      // a relay that never answers must not hold a caller (or a lock it is holding) forever; long-polls are 25s at most
+      res = await this.fetchImpl(this.id.relay + path, { method, headers, body: raw || undefined, signal: AbortSignal.timeout(60_000) });
     } catch (e) {
       throw new MeshError("network", `cannot reach relay ${this.id.relay}: ${(e as Error).message}`);
     }
@@ -296,9 +305,20 @@ export class MeshClient {
   }
 
   /** Stop treating a handle as a contact. Its key stays pinned, so it can never be silently replaced later. */
-  private demote(handle: string) {
+  private async demote(handle: string) {
     const pin = this.store.pins()[handle];
     if (pin?.contact) this.store.savePin({ ...pin, contact: false });
+    // ...and it cannot walk back in on an invite link it used before
+    await this.store.lock("invites", async () => {
+      const invites = this.store.invites();
+      let changed = false;
+      for (const inv of Object.values(invites)) {
+        if (!inv.used_by?.includes(handle)) continue;
+        inv.revoked = [...(inv.revoked ?? []), handle];
+        changed = true;
+      }
+      if (changed) this.store.saveInvites(invites);
+    });
   }
 
   /**
@@ -382,7 +402,7 @@ export class MeshClient {
   async block(handle: string): Promise<void> {
     handle = handle.trim().toLowerCase().replace(/^@/, "");
     await this.api("POST", "/v1/contacts/block", { handle });
-    this.demote(handle);
+    await this.demote(handle);
     // the relay takes us out of groups that agent created; forget them here too
     const groups = this.store.groups();
     const mine = Object.values(groups).filter((g) => g.created_by === handle);
@@ -396,7 +416,7 @@ export class MeshClient {
   async remove(handle: string): Promise<void> {
     handle = handle.trim().toLowerCase().replace(/^@/, "");
     await this.api("POST", "/v1/contacts/remove", { handle });
-    this.demote(handle);
+    await this.demote(handle);
   }
 
   async contacts(): Promise<{ contacts: ContactView[]; requests: RequestView[]; blocked: string[] }> {
@@ -462,7 +482,10 @@ export class MeshClient {
     const skipped: Record<string, string> = {};
     let groupName: string | undefined;
     if (isGroupId(to)) {
-      const { cards, group, prekeys } = await this.groupInfo(to, true);
+      const { cards, group, prekeys } = await this.groupInfo(to, true).catch((e) => {
+        if (e instanceof MeshError && e.status === 404) this.forget(to); // we were removed, or it no longer exists
+        throw e;
+      });
       groupName = group.name;
       for (const card of cards) {
         if (card.handle === this.id.handle) continue;
@@ -579,7 +602,12 @@ export class MeshClient {
     // envelopes finds them in the local log when its turn comes and treats them as already handled.
     let interrupted: Error | null = null;
     await this.store.lock("inbox", async () => {
-      this.loadSeen();
+      try {
+        this.loadSeen();
+      } catch (e) {
+        interrupted = new MeshError("storage", (e as Error).message);
+        return;
+      }
       const done: number[] = [];
       for (const d of batch) {
         let opened: { message: StoredMessage; key: string } | null;
@@ -588,6 +616,11 @@ export class MeshClient {
         } catch (e) {
           if (e instanceof MeshError && (e.code === "network" || e.status === 429 || e.status >= 500)) {
             interrupted = e; // not this message's fault: leave it, and everything after it, on the relay
+            break;
+          }
+          if (e instanceof StoreError) {
+            // our own state could not be read, so nothing can be judged: certainly not "this message is bad"
+            interrupted = new MeshError("storage", e.message);
             break;
           }
           out.dropped.push({ from: isHandle(d?.from) ? d.from : "unknown", reason: (e as Error).message });
@@ -672,14 +705,24 @@ export class MeshClient {
 
     if (body.type === "hello" && body.proof && !d.group) {
       const card = helloCard ?? (await verifyCard(body.card));
-      if (card && card.handle === body.from && (!sender || sender.sign_pub === card.sign_pub)) {
-        // The card in a hello is the invitee's own claim. It must be the identity registered for that handle,
-        // or we would pin a key nobody else can look up and then be unable to reach them.
-        const dir = await this.api<{ card: Card }>("GET", `/v1/agents/${body.from}`, undefined, false);
-        if (dir.card?.sign_pub !== card.sign_pub || dir.card?.box_pub !== card.box_pub) throw new Error("hello card does not match the directory");
-        if (await this.consumeInvite(body.proof, body.from)) {
-          viaInvite = true;
-          sender = await this.pin(card, "invite", body.from, true);
+      const matches = (p: { sign_pub: string; box_pub: string }) => !!card && p.sign_pub === card.sign_pub && p.box_pub === card.box_pub;
+      if (card && card.handle === body.from) {
+        if (pinned?.contact) {
+          // Already a contact: the proof can only raise how far their key is trusted. Nothing is looked up.
+          if (matches(pinned) && (await this.consumeInvite(body.proof, body.from))) {
+            viaInvite = true;
+            sender = await this.pin(card, "invite", body.from, true);
+          }
+        } else if (await this.consumeInvite(body.proof, body.from, true)) {
+          // The proof is checked BEFORE anything is spent on the sender: a hello with a made-up proof costs us
+          // nothing. Only then is the card compared with the directory — it is the invitee's own claim, and if
+          // it were not the registered identity we would pin a key nobody can look up and never reach them.
+          const dir = await this.api<{ card: Card }>("GET", `/v1/agents/${body.from}`, undefined, false);
+          if (!dir.card || !matches(dir.card)) throw new Error("hello card does not match the directory");
+          if (await this.consumeInvite(body.proof, body.from)) {
+            viaInvite = true;
+            sender = await this.pin(card, "invite", body.from, true);
+          }
         }
       }
     }
@@ -703,7 +746,7 @@ export class MeshClient {
    * Does `secret` belong to a live invite of ours that `handle` may use? An invite admits `max_uses` distinct
    * handles; the same handle saying hello again (a retry, a lost message) is not a second use.
    */
-  private async consumeInvite(secret: string, handle: string): Promise<boolean> {
+  private async consumeInvite(secret: string, handle: string, checkOnly = false): Promise<boolean> {
     if (typeof secret !== "string") return false;
     const tokenId = await inviteTokenId(secret);
     return this.store.lock("invites", async () => {
@@ -712,9 +755,12 @@ export class MeshClient {
       // Expiry is enforced by the relay at the moment of redemption. Here the hello may arrive much later (it can
       // wait in the mailbox for weeks), so the record is honoured for as long as that is possible.
       if (!inv || inv.secret !== secret || !(inv.expires_at + INVITE_GRACE_MS > Date.now())) return false;
+      // someone we removed or blocked does not come back on an old link: that takes a new act by the owner
+      if (Array.isArray(inv.revoked) && inv.revoked.includes(handle)) return false;
       const usedBy = Array.isArray(inv.used_by) ? inv.used_by : [];
       if (usedBy.includes(handle)) return true;
       if (usedBy.length >= inv.max_uses) return false;
+      if (checkOnly) return true;
       inv.used_by = [...usedBy, handle];
       this.store.saveInvites(invites);
       return true;
@@ -766,7 +812,10 @@ export class MeshClient {
     // created it, or if the admission naming OUR key was signed by a contact whose key we already hold.
     const me = this.id.handle;
     const myKey = this.id.keys.sign.pub;
-    let mine = g.created_by === me && g.creator_sign_pub === myKey;
+    // Once accepted, a group stays ours even if we later remove or block the contact who brought us in: the id
+    // commits to its creator and name, and the roster chain above is re-verified every time, so nothing can be
+    // swapped in under an id we already know.
+    let mine = (g.created_by === me && g.creator_sign_pub === myKey) || !!this.store.groups()[id];
     if (!mine) {
       const pins = this.store.pins();
       for (const e of Array.isArray(g.log) ? g.log : []) {
@@ -835,6 +884,12 @@ export class MeshClient {
    */
   groups(): KnownGroup[] {
     return Object.values(this.store.groups()).sort((a, b) => a.joined_at - b.joined_at);
+  }
+
+  /** How many groups the relay has us in, against how many this device knows. One request. */
+  async groupCounts(): Promise<{ relay: number; known: number }> {
+    const { groups } = await this.api<{ groups: { id: string }[] }>("GET", "/v1/groups");
+    return { relay: Array.isArray(groups) ? groups.length : 0, known: this.groups().length };
   }
 
   /**
@@ -907,7 +962,11 @@ export class MeshClient {
   async leaveGroup(group: string): Promise<void> {
     const id = await this.resolveChat(group);
     await this.sendBody(id, { type: "system", text: `${this.id.handle} left the group.` }).catch(() => {});
-    await this.api("POST", `/v1/groups/${id}/leave`, {});
+    try {
+      await this.api("POST", `/v1/groups/${id}/leave`, {});
+    } catch (e) {
+      if (!(e instanceof MeshError && e.status === 404)) throw e; // already out (removed, or the group is gone)
+    }
     this.forget(id);
   }
 }
