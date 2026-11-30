@@ -5,7 +5,7 @@
 
 import { SQL } from "bun";
 import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
-import type { AllowRow, AllowState, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
+import type { AllowRow, AllowState, AllowTransition, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS agents (
@@ -168,6 +168,31 @@ export class PostgresStorage implements Storage {
       ON CONFLICT (owner, peer) DO UPDATE SET state = excluded.state, note = excluded.note`;
   }
 
+  async transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null) {
+    return this.sql.begin(async (tx): Promise<AllowState | null> => {
+      // serialises every state-dependent change to this pair, whether or not a row exists yet
+      await tx`SELECT pg_advisory_xact_lock(hashtextextended(${owner + "|" + peer}, 0))`;
+      const [row] = await tx`SELECT state FROM allow WHERE owner = ${owner} AND peer = ${peer}`;
+      const current = (row?.state as AllowState | undefined) ?? null;
+      const next = change[current ?? "none"];
+      if (next === undefined) return current;
+      if (next === "delete") {
+        await tx`DELETE FROM allow WHERE owner = ${owner} AND peer = ${peer}`;
+        return null;
+      }
+      if (note !== undefined) {
+        await tx`
+          INSERT INTO allow (owner, peer, state, note, created_at) VALUES (${owner}, ${peer}, ${next}, ${note}, ${Date.now()})
+          ON CONFLICT (owner, peer) DO UPDATE SET state = excluded.state, note = excluded.note`;
+      } else {
+        await tx`
+          INSERT INTO allow (owner, peer, state, note, created_at) VALUES (${owner}, ${peer}, ${next}, NULL, ${Date.now()})
+          ON CONFLICT (owner, peer) DO UPDATE SET state = excluded.state`;
+      }
+      return next;
+    });
+  }
+
   async deleteAllow(owner: string, peer: string) {
     await this.sql`DELETE FROM allow WHERE owner = ${owner} AND peer = ${peer}`;
   }
@@ -183,7 +208,7 @@ export class PostgresStorage implements Storage {
   }
 
   async countRequestsBy(peer: string) {
-    const [r] = await this.sql`SELECT COUNT(*) AS n FROM allow WHERE peer = ${peer} AND state = 'pending'`;
+    const [r] = await this.sql`SELECT COUNT(*) AS n FROM allow WHERE peer = ${peer} AND state IN ('pending', 'refused')`;
     return Number(r.n);
   }
 
@@ -198,7 +223,7 @@ export class PostgresStorage implements Storage {
 
   async redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number) {
     return this.sql.begin(async (tx) => {
-      const [blocked] = await tx`SELECT 1 FROM allow WHERE owner = ${inviter} AND peer = ${redeemer} AND state IN ('blocked', 'refused')`;
+      const [blocked] = await tx`SELECT 1 FROM allow WHERE owner = ${inviter} AND peer = ${redeemer} AND state IN ('blocked', 'refused', 'shunned')`;
       if (blocked) return false;
       // one conditional update, so two nodes cannot both spend the last use
       const used = await tx`
@@ -268,12 +293,15 @@ export class PostgresStorage implements Storage {
         SELECT COUNT(*) AS n, COALESCE(BOOL_OR(handle = ${handle}), false) AS present FROM group_members WHERE grp = ${id}`;
       if (present) return true;
       if (Number(n) >= maxSize) return false;
+      let fresh = false;
       if (entry) {
+        const known = await tx`SELECT 1 FROM group_log WHERE grp = ${id} AND handle = ${entry.handle} AND sign_pub = ${entry.sign_pub} LIMIT 1`;
+        fresh = known.length === 0;
         const [{ n: logged }] = await tx`SELECT COUNT(*) AS n FROM group_log WHERE grp = ${id}`;
-        if (Number(logged) >= maxSize * 2) return false;
+        if (fresh && Number(logged) >= maxSize * 2) return false;
       }
       await tx`INSERT INTO group_members (grp, handle, joined_at) VALUES (${id}, ${handle}, ${Date.now()})`;
-      if (entry) {
+      if (entry && fresh) {
         await tx`
           INSERT INTO group_log (grp, handle, sign_pub, added_by, ts, sig)
           VALUES (${id}, ${entry.handle}, ${entry.sign_pub}, ${entry.added_by}, ${entry.ts}, ${entry.sig})`;

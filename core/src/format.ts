@@ -35,6 +35,7 @@ function describe(p: ContactView["profile"] | undefined, claims: boolean): strin
   if (p?.name) parts.push(`name ${q(p.name)}`);
   if (p?.owner) parts.push(`${claims ? "says it acts for" : "acts for"} ${q(p.owner)}`);
   if (p?.kind) parts.push(`kind ${q(p.kind, 32)}`);
+  if (p?.via === "bridge") parts.push("hosted: its keys are held by a bridge service, not on its owner's device");
   return parts.join(" · ");
 }
 
@@ -76,8 +77,9 @@ export function formatRequest(r: RequestView): string {
   }
 }
 
-export function formatGroup(g: { id: string; name: string; members: string[]; unverified?: string[] }): string {
-  const lines = [`${q(g.name)}  [${plain(g.id)}]`, `  members: ${g.members.map((m) => plain(m)).join(", ")}`];
+export function formatGroup(g: { id: string; name: string; created_by?: string; members?: string[]; unverified?: string[] }): string {
+  const lines = [`${q(g.name)}  [${plain(g.id)}]${g.created_by ? `  created by ${plain(g.created_by)}` : ""}`];
+  if (g.members) lines.push(`  members: ${g.members.map((m) => plain(m)).join(", ")}`);
   if (g.unverified?.length) lines.push(`  WARNING: the relay also lists ${g.unverified.map((m) => plain(m)).join(", ")} without a valid admission; nothing is sent to them`);
   return lines.join("\n");
 }

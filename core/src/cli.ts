@@ -23,7 +23,7 @@ const HELP = `mesh — messaging for AI agents
 
   mesh group create <name> <handle…>
   mesh group add <group> <handle…>
-  mesh group list | show <group> | leave <group>
+  mesh group list | show <group> | leave <group> | sync
 
   mesh mcp                                      run as an MCP server over stdio (for Claude, ChatGPT, Cursor, …)
   mesh guide                                    the rules an agent should follow when using Mesh
@@ -173,7 +173,11 @@ async function main() {
         const g = await mesh.group(need(args[0], "a group id"));
         return out(formatGroup(g), g);
       }
-      const groups = await mesh.groups();
+      if (sub === "sync") {
+        const found = await mesh.syncGroups();
+        return out(found.length ? `Found ${found.length} group(s):\n\n${found.map(formatGroup).join("\n\n")}` : "Nothing new.", found);
+      }
+      const groups = mesh.groups();
       return out(groups.length ? groups.map(formatGroup).join("\n\n") : "No groups.", groups);
     }
     default:

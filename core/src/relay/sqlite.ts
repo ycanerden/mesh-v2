@@ -2,7 +2,7 @@
 
 import { Database } from "bun:sqlite";
 import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
-import type { AllowRow, AllowState, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
+import type { AllowRow, AllowState, AllowTransition, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
 
 type AgentRow = { handle: string; sign_pub: string; box_pub: string; profile: string; card_ts: number; card_sig: string };
 
@@ -109,9 +109,14 @@ export class SqliteStorage implements Storage {
          ON CONFLICT(owner, peer) DO UPDATE SET state = excluded.state, note = excluded.note`,
       ),
       delAllow: db.query("DELETE FROM allow WHERE owner = ? AND peer = ?"),
+      setState: db.query(
+        `INSERT INTO allow (owner, peer, state, note, created_at) VALUES (?, ?, ?, NULL, ?)
+         ON CONFLICT(owner, peer) DO UPDATE SET state = excluded.state`,
+      ),
+      logged: db.query<{ n: number }, [string, string, string]>("SELECT 1 AS n FROM group_log WHERE grp = ? AND handle = ? AND sign_pub = ? LIMIT 1"),
       listAllow: db.query<AllowRow, [string]>("SELECT peer, state, note, created_at FROM allow WHERE owner = ? ORDER BY created_at, peer"),
       requestsFor: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM allow WHERE owner = ? AND state = 'pending'"),
-      requestsBy: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM allow WHERE peer = ? AND state = 'pending'"),
+      requestsBy: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM allow WHERE peer = ? AND state IN ('pending', 'refused')"),
       putInvite: db.query(
         `INSERT INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (?, ?, ?, 0, ?)
          ON CONFLICT(token_id) DO UPDATE SET max_uses = excluded.max_uses, uses = 0, expires_at = excluded.expires_at
@@ -190,6 +195,21 @@ export class SqliteStorage implements Storage {
     this.q.setAllow.run(owner, peer, state, note, Date.now());
   }
 
+  async transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null) {
+    return this.db.transaction((): AllowState | null => {
+      const current = this.q.allow.get(owner, peer)?.state ?? null;
+      const next = change[current ?? "none"];
+      if (next === undefined) return current;
+      if (next === "delete") {
+        this.q.delAllow.run(owner, peer);
+        return null;
+      }
+      if (note !== undefined) this.q.setAllow.run(owner, peer, next, note, Date.now());
+      else this.q.setState.run(owner, peer, next, Date.now());
+      return next;
+    })();
+  }
+
   async deleteAllow(owner: string, peer: string) {
     this.q.delAllow.run(owner, peer);
   }
@@ -215,7 +235,7 @@ export class SqliteStorage implements Storage {
       const inv = this.q.invite.get(tokenId);
       if (!inv || inv.handle !== inviter || inv.expires_at < now || inv.uses >= inv.max_uses) return false;
       const theirs = this.q.allow.get(inviter, redeemer)?.state;
-      if (theirs === "blocked" || theirs === "refused") return false;
+      if (theirs === "blocked" || theirs === "refused" || theirs === "shunned") return false;
       this.q.useInvite.run(tokenId);
       this.q.setAllow.run(inviter, redeemer, "accepted", null, now);
       this.q.setAllow.run(redeemer, inviter, "accepted", null, now);
@@ -278,9 +298,10 @@ export class SqliteStorage implements Storage {
     return this.db.transaction(() => {
       if (this.q.isMember.get(id, handle)) return true;
       if (this.q.memberCount.get(id)!.n >= maxSize) return false;
-      if (entry && this.q.logCount.get(id)!.n >= maxSize * 2) return false;
+      const fresh = entry && !this.q.logged.get(id, entry.handle, entry.sign_pub);
+      if (fresh && this.q.logCount.get(id)!.n >= maxSize * 2) return false;
       this.q.addMember.run(id, handle, Date.now());
-      if (entry) this.q.logEntry.run(id, entry.handle, entry.sign_pub, entry.added_by, entry.ts, entry.sig);
+      if (fresh) this.q.logEntry.run(id, entry.handle, entry.sign_pub, entry.added_by, entry.ts, entry.sig);
       return true;
     })();
   }

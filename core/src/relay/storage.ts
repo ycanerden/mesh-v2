@@ -18,12 +18,17 @@ import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
  *   accepted   yes
  *   pending    PEER asked; OWNER has not decided
  *   blocked    OWNER blocked a PEER it had accepted. PEER's messages are dropped but look delivered.
- *   refused    OWNER blocked a PEER it had never accepted. To PEER this looks exactly like an unanswered request.
+ *   refused    OWNER blocked a PEER whose request was outstanding. To PEER it stays an unanswered request,
+ *              and still counts as one against PEER's cap.
+ *   shunned    OWNER blocked a PEER that had not asked (or has since withdrawn). To PEER there is nothing at all.
  *
  * The rule that keeps consent sound: a row only ever becomes "accepted" through OWNER's own signed request.
  * Nothing PEER does can move it there.
  */
-export type AllowState = "accepted" | "pending" | "blocked" | "refused";
+export type AllowState = "accepted" | "pending" | "blocked" | "refused" | "shunned";
+
+/** What a state (or the absence of a row) should become. States not listed are left alone. */
+export type AllowTransition = Partial<Record<AllowState | "none", AllowState | "delete">>;
 
 export interface AllowRow {
   peer: string;
@@ -68,11 +73,18 @@ export interface Storage {
   /** For one sender, the state each of `owners` holds towards it. Missing = no relationship. */
   getAllowMany(owners: string[], peer: string): Promise<Map<string, AllowState>>;
   setAllow(owner: string, peer: string, state: AllowState, note?: string | null): Promise<void>;
+  /**
+   * Read a row and change it in one atomic step, according to its current state. Returns the state afterwards
+   * (null if there is no row). Every change to a row that depends on what the row currently says goes through
+   * here: a read followed by a separate write would let, say, a block that lands in between be overwritten.
+   * `note` is stored when given.
+   */
+  transitionAllow(owner: string, peer: string, change: AllowTransition, note?: string | null): Promise<AllowState | null>;
   deleteAllow(owner: string, peer: string): Promise<void>;
   listAllow(owner: string): Promise<AllowRow[]>;
   /** requests waiting on `owner` to decide */
   countRequestsFor(owner: string): Promise<number>;
-  /** requests `peer` has sent that nobody has answered */
+  /** requests `peer` has sent that are unanswered from its point of view (pending or refused) */
   countRequestsBy(peer: string): Promise<number>;
 
   // invites
@@ -98,9 +110,10 @@ export interface Storage {
   groupMembers(id: string): Promise<string[]>;
   isMember(id: string, handle: string): Promise<boolean>;
   /**
-   * Admit a member and append their signed roster entry (null for the creator). false if the group is at `maxSize`,
-   * or its admission log has reached 2 x `maxSize` entries — the log is downloaded and verified by every member,
-   * so it must not be growable without bound by cycling members in and out.
+   * Admit a member and append their signed roster entry (null for the creator). An identity that already has an
+   * entry in the log is re-admitted without a new one — the old signature still proves it — so cycling a member
+   * in and out costs nothing. false if the group is at `maxSize`, or 2 x `maxSize` distinct identities have ever
+   * been admitted: the log is downloaded and verified by every member, so it cannot be unbounded.
    */
   addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number): Promise<boolean>;
   /** The append-only admission log, oldest first. Entries outlive membership so later chains stay verifiable. */

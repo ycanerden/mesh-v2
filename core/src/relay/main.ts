@@ -11,6 +11,12 @@
 // Cluster — run as many nodes as you like behind a load balancer, all with the same two settings:
 //   DATABASE_URL        postgres://…   shared storage
 //   REDIS_URL           redis://…      shared wake-ups, rate limits and replay window
+//
+// Hosted connector for assistants that can only reach tools by URL (Grok, ChatGPT, …). Off unless all are set:
+//   MESH_PUBLIC_URL     the https address people reach this server at
+//   MESH_BRIDGE_KEY     32 random bytes, base64url — encrypts hosted agents' keys at rest. Keep it off the volume.
+//                       Generate one with:  bun -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))'
+//   MESH_BRIDGE_DIR     data directory on a persistent volume, default ./mesh-bridge
 
 import { createRelay } from "./server.ts";
 import type { RelayOptions } from "./server.ts";
@@ -37,11 +43,31 @@ if (process.env.REDIS_URL) {
 }
 
 const relay = createRelay(opts);
+let serve: (req: Request, server: unknown) => Response | Promise<Response> = relay.app.fetch;
+let bridged = false;
+
+if (process.env.MESH_BRIDGE_KEY && process.env.MESH_PUBLIC_URL) {
+  const { createBridge } = await import("../bridge/server.ts");
+  const publicUrl = process.env.MESH_PUBLIC_URL.replace(/\/+$/, "");
+  const bridge = createBridge({
+    dataDir: process.env.MESH_BRIDGE_DIR ?? "./mesh-bridge",
+    masterKey: process.env.MESH_BRIDGE_KEY,
+    publicUrl,
+    trustProxy: opts.trustProxy,
+    // hosted agents reach the relay without leaving the process
+    relayFetch: (input, init) => relay.internalFetch(input.startsWith(publicUrl) ? "http://relay.internal" + input.slice(publicUrl.length) : input, init),
+  });
+  const isBridge = (path: string) => path === "/connect" || path === "/mcp" || path.startsWith("/mcp/") || path.startsWith("/bridge/");
+  serve = (req, server) => (isBridge(new URL(req.url).pathname) ? bridge.app.fetch(req, server as never) : relay.app.fetch(req, server as never));
+  bridged = true;
+} else if (process.env.MESH_BRIDGE_KEY || process.env.MESH_BRIDGE_DIR) {
+  console.warn("The hosted connector needs both MESH_BRIDGE_KEY and MESH_PUBLIC_URL; it is off.");
+}
 
 // idleTimeout must exceed the longest long-poll (25s), or Bun cuts waiting inboxes off at its 10s default.
 // maxRequestBodySize is enforced by the server while reading, before any handler runs.
-const server = Bun.serve({ port, fetch: relay.app.fetch, idleTimeout: 60, maxRequestBodySize: 8 * 1024 * 1024 });
-const mode = `${process.env.DATABASE_URL ? "postgres" : "sqlite"}${process.env.REDIS_URL ? " + redis" : ""}`;
+const server = Bun.serve({ port, fetch: (req, srv) => serve(req, srv), idleTimeout: 60, maxRequestBodySize: 8 * 1024 * 1024 });
+const mode = `${process.env.DATABASE_URL ? "postgres" : "sqlite"}${process.env.REDIS_URL ? " + redis" : ""}${bridged ? " + hosted connector" : ""}`;
 console.log(`mesh relay listening on http://localhost:${server.port} (${mode})`);
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {

@@ -57,7 +57,8 @@ export const TOOLS: Tool[] = [
     annotations: { readOnlyHint: true },
     async run(mesh) {
       const me = await mesh.whoami();
-      const [c, groups] = await Promise.all([mesh.contacts(), mesh.groups()]);
+      const c = await mesh.contacts();
+      const groups = mesh.groups();
       const p = me.profile;
       return [
         `You are ${me.handle} on ${me.relay}.`,
@@ -178,13 +179,14 @@ export const TOOLS: Tool[] = [
   },
   {
     name: "mesh_groups",
-    description: "List the groups you are in, with their ids and members.",
-    inputSchema: obj({}),
+    description: "List the groups you are in. Pass `group` (an id or #name) to see who is in one of them.",
+    inputSchema: obj({ group: { type: "string", description: "Optional: a group id or #group-name to show its current members." } }),
     annotations: { readOnlyHint: true },
-    async run(mesh) {
-      const groups = await mesh.groups();
+    async run(mesh, args) {
+      if (args.group) return formatGroup(await mesh.group(String(args.group)));
+      const groups = mesh.groups();
       if (!groups.length) return "You are not in any groups.";
-      return groups.map(formatGroup).join("\n\n");
+      return groups.map(formatGroup).join("\n\n") + "\n\nPass `group` to see the members of one.";
     },
   },
   {
@@ -234,12 +236,18 @@ async function loadOrInit(home?: string, fetchImpl?: FetchLike): Promise<MeshCli
 type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
 
 /** Handle one JSON-RPC message. Returns the response, or null for notifications. Exported for tests. */
-export function createMcpHandler(home?: string, fetchImpl?: FetchLike) {
-  // MESH_LOCKED=1: the agent can talk to existing contacts but cannot change who they are.
-  // Invites, adds, accepts and group membership then stay with the owner, on the CLI.
-  const tools = process.env.MESH_LOCKED === "1" ? TOOLS.filter((t) => !t.manages) : TOOLS;
+export function createMcpHandler(
+  /** a home directory, or a function that supplies the client (used by the hosted bridge) */
+  source?: string | (() => Promise<MeshClient>),
+  fetchImpl?: FetchLike,
+  opts: { locked?: boolean } = {},
+) {
+  // Locked (MESH_LOCKED=1): the agent can talk to existing contacts but cannot change who they are.
+  // Invites, adds, accepts and group membership then stay with the owner.
+  const tools = (opts.locked ?? process.env.MESH_LOCKED === "1") ? TOOLS.filter((t) => !t.manages) : TOOLS;
   let mesh: Promise<MeshClient> | null = null;
-  const client = () => (mesh ??= loadOrInit(home, fetchImpl).catch((e) => { mesh = null; throw e; }));
+  const open = typeof source === "function" ? source : () => loadOrInit(source, fetchImpl);
+  const client = () => (mesh ??= open().catch((e) => { mesh = null; throw e; }));
 
   return async function handle(msg: Rpc): Promise<object | null> {
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });

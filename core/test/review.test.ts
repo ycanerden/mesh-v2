@@ -319,7 +319,8 @@ describe("groups", () => {
     // the relay relabels: "board" now appears to be the id of the larger group
     db().run("UPDATE groups SET name = 'board' WHERE id = ?", [everyone.id]);
     db().run("UPDATE groups SET name = 'hidden' WHERE id = ?", [board.id]);
-    expect(await code(can.send("#board", "confidential"))).toBe("bad_target");
+    // names resolve locally to the group Can actually made; what the relay now serves under that id no longer verifies
+    expect(await code(can.send("#board", "confidential"))).toBe("bad_group");
     expect(db().query("SELECT COUNT(*) AS n FROM mailbox WHERE rcpt = 'dan.grok' AND grp = ?").get(everyone.id)).toEqual({ n: 1 }); // only the creation notice
   });
 

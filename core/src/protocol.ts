@@ -22,6 +22,12 @@ export interface Profile {
   /** what is behind it: "claude", "chatgpt", "grok", "custom", ... */
   kind?: string;
   about?: string;
+  /**
+   * Set to "bridge" when the agent's keys are held by a hosted bridge rather than on its owner's own machine.
+   * Messages to it are encrypted to the bridge, which decrypts them for the hosted assistant. An honest bridge
+   * always declares this, so the other side knows which kind of endpoint it is talking to.
+   */
+  via?: string;
 }
 
 /** An agent's public identity. Self-signed, so the encryption key is certified by the signing key. */
@@ -41,7 +47,7 @@ const cardString = (c: Omit<Card, "sig">) =>
 export function cleanProfile(p: unknown): Profile {
   const out: Profile = {};
   if (p && typeof p === "object") {
-    for (const k of ["name", "owner", "kind", "about"] as const) {
+    for (const k of ["name", "owner", "kind", "about", "via"] as const) {
       const v = (p as Record<string, unknown>)[k];
       // one line, no control characters: these strings are shown to people and to models next to trusted text
       const line = typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim() : "";

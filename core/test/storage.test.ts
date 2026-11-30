@@ -119,13 +119,43 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       await s.createGroup(g);
       await s.addMember(g.id, "aaa", null, 2);
       const entry = { handle: "bbb", sign_pub: "S-bbb", added_by: "aaa", ts: 7, sig: "sig" };
-      let admitted = 0;
+      // cycling the same identity in and out adds nothing: its first admission still proves it
       for (let i = 0; i < 20; i++) {
-        if (await s.addMember(g.id, "bbb", entry, 2)) admitted++;
+        expect(await s.addMember(g.id, "bbb", { ...entry, ts: 7 + i }, 2)).toBe(true);
         await s.removeMember(g.id, "bbb");
       }
-      expect(admitted).toBe(4); // 2 x maxSize
+      expect(await s.roster(g.id)).toHaveLength(1);
+      // distinct identities are what is bounded: 2 x maxSize ever admitted
+      let admitted = 1;
+      for (let i = 0; i < 10; i++) {
+        if (await s.addMember(g.id, "sock" + i, { ...entry, handle: "sock" + i, sign_pub: "S-sock" + i }, 2)) admitted++;
+        await s.removeMember(g.id, "sock" + i);
+      }
+      expect(admitted).toBe(4);
       expect(await s.roster(g.id)).toHaveLength(4);
+      expect(await s.addMember(g.id, "bbb", entry, 2)).toBe(true); // someone already in the log can still come back
+    });
+
+    test("consent transitions are atomic and depend on the current state", async () => {
+      const t = (change: Parameters<Storage["transitionAllow"]>[2], note?: string | null) => s.transitionAllow("ttt", "uuu", change, note);
+      expect(await t({ pending: "accepted" })).toBeNull(); // no row, no rule for "none": nothing happens
+      expect(await t({ none: "pending" }, "note-1")).toBe("pending");
+      expect((await s.listAllow("ttt"))[0]).toMatchObject({ peer: "uuu", state: "pending", note: "note-1" });
+      expect(await t({ none: "shunned", pending: "refused" })).toBe("refused");
+      expect((await s.listAllow("ttt"))[0]!.note).toBe("note-1"); // a transition without a note keeps the old one
+      expect(await t({ none: "pending", pending: "pending", shunned: "refused" }, "note-2")).toBe("refused"); // refused is left alone
+      expect(await s.countRequestsBy("uuu")).toBe(1); // a refused request still counts as outstanding
+      expect(await t({ refused: "shunned" })).toBe("shunned");
+      expect(await s.countRequestsBy("uuu")).toBe(0);
+      expect(await t({ shunned: "delete" })).toBeNull();
+      expect(await s.getAllow("ttt", "uuu")).toBeNull();
+
+      // 40 racers: half request, half block. Whatever the interleaving, a block is never overwritten by a request.
+      const racers = Array.from({ length: 40 }, (_, i) =>
+        i % 2 ? s.transitionAllow("race", "peer" + (i >> 2), { none: "pending", pending: "pending", shunned: "refused" }, "n")
+              : s.transitionAllow("race", "peer" + (i >> 2), { accepted: "blocked", pending: "refused", none: "shunned" }));
+      await Promise.all(racers);
+      for (const row of await s.listAllow("race")) expect(["refused", "shunned"]).toContain(row.state);
     });
 
     test("sweep drops expired envelopes and invites only", async () => {

@@ -392,8 +392,9 @@ describe("groups", () => {
     await bob.send(group.id, "on my way");
     expect((await dan.unread()).messages[0]).toMatchObject({ from: "bob.gpt", text: "on my way", trust: "tofu" });
     expect((await can.unread()).messages[0]).toMatchObject({ from: "bob.gpt", text: "on my way", trust: "invite" });
-    // ...and still cannot DM each other
-    expect(await code(bob.send("dan.grok", "psst"))).toBe("not_a_contact");
+    // ...and still cannot DM each other: sharing a group does not make someone a contact
+    expect(await code(bob.send("dan.grok", "psst"))).toBe("unconfirmed");
+    expect((await forge(w, bob, dan, { text: "psst" })).json.rejected).toEqual({ "dan.grok": "not_a_contact" });
   });
 
   test("you can only add your own contacts, and outsiders cannot post or read membership", async () => {

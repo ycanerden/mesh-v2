@@ -28,7 +28,7 @@ import {
   verifyRosterEntry,
 } from "../protocol.ts";
 import type { Card, GroupInfo, RosterEntry, Sealed } from "../protocol.ts";
-import { canonical } from "../crypto.ts";
+import { b64u, canonical } from "../crypto.ts";
 import { MemoryBus, MemoryLimiter } from "./storage.ts";
 import type { Bus, Limiter, QueuedEnvelope, Storage } from "./storage.ts";
 import { SqliteStorage } from "./sqlite.ts";
@@ -51,6 +51,10 @@ export interface RelayLimits {
   /** days an undelivered envelope is kept */
   mailboxTtlDays: number;
   maxGroupSize: number;
+  /** groups one agent may be a member of — being added to a group costs the member something, so it is bounded */
+  maxGroupsPerAgent: number;
+  /** groups one agent may create per hour */
+  groupsPerHour: number;
   /** contact requests one agent may have outstanding */
   maxPendingRequests: number;
   /** new handles per IP per hour (0 = unlimited) */
@@ -69,6 +73,8 @@ export const DEFAULT_LIMITS: RelayLimits = {
   maxMailbox: 5000,
   mailboxTtlDays: 30,
   maxGroupSize: 256,
+  maxGroupsPerAgent: 200,
+  groupsPerHour: 30,
   maxPendingRequests: 50,
   registrationsPerHour: 20,
   maxWaitSeconds: 25,
@@ -107,6 +113,7 @@ export function createRelay(opts: RelayOptions = {}) {
   const store: Storage = opts.storage ?? new SqliteStorage(opts.dbPath ?? ":memory:");
   const bus: Bus = opts.bus ?? new MemoryBus();
   const limiter: Limiter = opts.limiter ?? new MemoryLimiter();
+  const internalToken = b64u(crypto.getRandomValues(new Uint8Array(32)));
   const stats = { started_at: Date.now(), requests: 0, envelopes_queued: 0, envelopes_delivered: 0, rejected: 0 };
 
   const hit = (key: string, max: number, windowMs: number, cost = 1) => limiter.hit(key, max, windowMs, cost);
@@ -131,7 +138,9 @@ export function createRelay(opts: RelayOptions = {}) {
   app.use("*", async (c, next) => {
     stats.requests++;
     // Before any body is read or signature checked: unauthenticated traffic must not be free.
-    if (c.req.path !== "/health" && !(await hit("ip:" + clientIp(c), limits.requestsPerMinutePerIp, 60_000))) {
+    // Requests made in-process by a co-hosted bridge carry a secret only this process knows; they have no
+    // address of their own, and are limited per agent like everyone else once authenticated.
+    if (c.req.path !== "/health" && !(await ipHit(c, "ip:", limits.requestsPerMinutePerIp, 60_000))) {
       throw bad("rate_limited", "too many requests from this address", 429);
     }
     await next();
@@ -150,6 +159,10 @@ export function createRelay(opts: RelayOptions = {}) {
       return "local"; // in-process calls (tests, embedding)
     }
   };
+
+  /** A per-address limit. In-process callers have no address; whoever co-hosts them applies its own limits. */
+  const ipHit = async (c: Context<Env>, bucket: string, max: number, windowMs: number): Promise<boolean> =>
+    c.req.header("x-mesh-internal") === internalToken || hit(bucket + clientIp(c), max, windowMs);
 
   const readJson = async (c: Context<Env>): Promise<{ raw: string; body: Record<string, unknown> }> => {
     if (Number(c.req.header("content-length") ?? 0) > MAX_BODY_BYTES) throw bad("too_large", "request too large", 413);
@@ -220,7 +233,7 @@ export function createRelay(opts: RelayOptions = {}) {
     if (existing && existing.box_pub !== card.box_pub) throw bad("key_change", "key rotation is not supported in v0", 409);
     if (existing) await store.putPrekey(card.handle, prekey);
     if (existing && card.ts <= existing.ts) return c.json({ ok: true, handle: card.handle, created: false });
-    if (!existing && !(await hit("reg:" + clientIp(c), limits.registrationsPerHour, 3_600_000))) {
+    if (!existing && !(await ipHit(c, "reg:", limits.registrationsPerHour, 3_600_000))) {
       throw bad("rate_limited", "too many registrations from this address", 429);
     }
     // the card is stored exactly as signed, so anyone can re-verify it later
@@ -241,7 +254,7 @@ export function createRelay(opts: RelayOptions = {}) {
 
   // Exact-handle lookup only. There is deliberately no search and no listing: you cannot crawl the directory.
   app.get("/v1/agents/:handle", async (c) => {
-    if (!(await hit("lookup:" + clientIp(c), limits.lookupsPerMinute, 60_000))) throw bad("rate_limited", "too many lookups", 429);
+    if (!(await ipHit(c, "lookup:", limits.lookupsPerMinute, 60_000))) throw bad("rate_limited", "too many lookups", 429);
     const card = await mustExist(wantHandle(c.req.param("handle")));
     return c.json({ card, prekey: (await store.getPrekeys([card.handle])).get(card.handle) ?? null });
   });
@@ -280,7 +293,9 @@ export function createRelay(opts: RelayOptions = {}) {
     const card = await store.getAgent(inviter);
     if (!card) throw fail;
     // Already connected: nothing to spend. This lets an invitee whose first hello was lost run the link again.
-    if ((await store.getAllow(inviter, me)) === "accepted" && (await store.getAllow(me, inviter)) === "accepted") return c.json({ ok: true, card });
+    // (A contact who has blocked the caller answers the same way: this must not become a way to probe for a block.)
+    const theirs = await store.getAllow(inviter, me);
+    if ((theirs === "accepted" || theirs === "blocked") && (await store.getAllow(me, inviter)) === "accepted") return c.json({ ok: true, card });
     const tokenId = String(c.var.body.token_id ?? "");
     if (!/^[A-Za-z0-9_-]{22}$/.test(tokenId) || !(await store.redeemInvite(await inviteTokenHash(tokenId), inviter, me, Date.now()))) throw fail;
     return c.json({ ok: true, card });
@@ -296,46 +311,43 @@ export function createRelay(opts: RelayOptions = {}) {
 
     // Throughout: the caller may only ever move ITS OWN row to "accepted". The other side's row changes to
     // "accepted" solely through the other side's own signed request. (Getting this wrong once let an agent
-    // approve its own contact request.)
+    // approve its own contact request.) Changes to the other side's row are single atomic transitions, so a
+    // decision they make at the same moment can never be overwritten.
     const theirs = await store.getAllow(to, me);
-    const mine = await store.getAllow(me, to);
-    if (theirs === "blocked" || theirs === "refused") {
-      // A block is never revealed: the caller sees exactly what it would see from someone who has not answered
-      // (refused) or from a contact who simply stays quiet (blocked).
+    if (theirs === "accepted" || theirs === "blocked") {
+      // They accepted us at some point. If they have since blocked us, the answer is the same: a block is never
+      // revealed, and a blocked contact sees what it would see from a contact who simply stays quiet.
       await store.setAllow(me, to, "accepted");
-      return c.json({ ok: true, state: theirs === "blocked" ? "accepted" : "pending" });
-    }
-    if (theirs === "accepted") {
-      // they accepted us earlier, or they asked first and are waiting on us: our consent completes it
-      await store.setAllow(me, to, "accepted");
-      bus.publish(to);
+      if (theirs === "accepted") bus.publish(to);
       return c.json({ ok: true, state: "accepted" });
     }
-    if (theirs !== "pending" && (await store.countRequestsBy(me)) >= limits.maxPendingRequests) {
+    // From here the caller sees "pending" whatever the truth is: no row, an open request, or a refusal.
+    const alreadyCounted = theirs === "pending" || theirs === "refused";
+    if (!alreadyCounted && (await store.countRequestsBy(me)) >= limits.maxPendingRequests) {
       throw bad("rate_limited", "too many unanswered contact requests — wait for some to be answered", 429);
     }
-    if (mine !== "accepted") await store.setAllow(me, to, "accepted");
-    await store.setAllow(to, me, "pending", note); // theirs is unset or already pending here; never an existing decision
-    bus.publish(to);
-    return c.json({ ok: true, state: "pending" });
+    await store.setAllow(me, to, "accepted");
+    const now = await store.transitionAllow(to, me, { none: "pending", pending: "pending", shunned: "refused" }, note);
+    if (now === "pending") bus.publish(to);
+    return c.json({ ok: true, state: now === "accepted" || now === "blocked" ? "accepted" : "pending" });
   });
 
   app.post("/v1/contacts/accept", auth, async (c) => {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
-    const st = await store.getAllow(me, peer);
-    // Only a request that PEER actually sent can be accepted. Our row being "accepted" already means there is
-    // nothing to do — in particular it must not be taken as licence to write PEER's row.
-    if (st !== "pending" && st !== "accepted") throw bad("no_request", `no contact request from ${peer}`, 404);
-    if (st === "pending") await store.setAllow(me, peer, "accepted");
+    // Only a request that PEER actually sent can be accepted, and only our own row moves. If our row already
+    // says "accepted" there is nothing to do — it is not licence to touch PEER's row.
+    const now = await store.transitionAllow(me, peer, { pending: "accepted" });
+    if (now !== "accepted") throw bad("no_request", `no contact request from ${peer}`, 404);
     return c.json({ ok: true, card: await mustExist(peer) });
   });
 
   app.post("/v1/contacts/block", auth, async (c) => {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
-    const prev = await store.getAllow(me, peer);
-    await store.setAllow(me, peer, prev === "accepted" || prev === "blocked" ? "blocked" : "refused");
+    await store.transitionAllow(me, peer, { accepted: "blocked", pending: "refused", none: "shunned" });
+    // A block also takes us out of the groups that agent created, so it cannot keep reaching us through them.
+    for (const g of await store.groupsOf(me)) if (g.created_by === peer) await store.removeMember(g.id, me);
     return c.json({ ok: true });
   });
 
@@ -343,9 +355,9 @@ export function createRelay(opts: RelayOptions = {}) {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
     await store.deleteAllow(me, peer);
-    // removing withdraws our side; it also withdraws what the peer had granted or was still deciding, but never a block
-    const theirs = await store.getAllow(peer, me);
-    if (theirs === "accepted" || theirs === "pending") await store.deleteAllow(peer, me);
+    // Removing withdraws our side, and with it whatever the peer had granted or was still deciding. A block of
+    // theirs stays a block, but no longer one that answers "accepted" or counts as an open request of ours.
+    await store.transitionAllow(peer, me, { accepted: "delete", pending: "delete", blocked: "shunned", refused: "shunned" });
     return c.json({ ok: true });
   });
 
@@ -359,7 +371,7 @@ export function createRelay(opts: RelayOptions = {}) {
     for (const r of rows) {
       const card = cards.get(r.peer);
       if (!card) continue;
-      if (r.state === "blocked" || r.state === "refused") blocked.push(r.peer);
+      if (r.state === "blocked" || r.state === "refused" || r.state === "shunned") blocked.push(r.peer);
       else if (r.state === "pending") requests.push({ handle: r.peer, card, note: r.note ? JSON.parse(r.note) : null, ts: r.created_at });
       else {
         // someone who blocked us after accepting still shows as a contact: the block is not ours to see
@@ -406,7 +418,7 @@ export function createRelay(opts: RelayOptions = {}) {
       if (members ? !members.has(rcpt) : st !== "accepted" && st !== "blocked") { rejected[rcpt] = members ? "not_a_member" : "not_a_contact"; continue; }
       // Dropped silently, so a block is never revealed: a blocked contact sees "delivered", like any message that
       // goes unanswered; someone refused before ever being accepted got "not_a_contact" above, like any stranger.
-      if (st === "blocked" || st === "refused") { delivered.push(rcpt); continue; }
+      if (st === "blocked" || st === "refused" || st === "shunned") { delivered.push(rcpt); continue; }
       queue.push({ rcpt, sender: me, id, group: grp, env: json, ts: now });
     }
     const full = await store.enqueue(queue, limits.maxMailbox);
@@ -452,6 +464,7 @@ export function createRelay(opts: RelayOptions = {}) {
       if (h === by.handle || (await store.isMember(grp, h))) continue;
       // you can only bring your own contacts into a group
       if ((await store.getAllow(h, by.handle)) !== "accepted") { rejected[h] = "not_a_contact"; continue; }
+      if ((await store.groupsOf(h)).length >= limits.maxGroupsPerAgent) { rejected[h] = "in_too_many_groups"; continue; }
       // the adder vouches, by signature, for exactly the key the directory holds. Clients re-check this themselves.
       const entry: RosterEntry = { handle: h, sign_pub: String(e.sign_pub), added_by: by.handle, ts: Number(e.ts), sig: String(e.sig) };
       if (entry.sign_pub !== card.sign_pub || !(await verifyRosterEntry(by.sign_pub, grp, entry))) { rejected[h] = "bad_roster_entry"; continue; }
@@ -483,6 +496,8 @@ export function createRelay(opts: RelayOptions = {}) {
     const id = await groupId(me.sign_pub, nonce, name);
     if (c.var.body.id !== id) throw bad("bad_group", "group id does not match creator key, nonce and name");
     if (await store.getGroup(id)) throw bad("exists", "that group already exists", 409);
+    if ((await store.groupsOf(me.handle)).length >= limits.maxGroupsPerAgent) throw bad("in_too_many_groups", `an agent can be in at most ${limits.maxGroupsPerAgent} groups`, 429);
+    if (!(await hit("grp:" + me.handle, limits.groupsPerHour, 3_600_000))) throw bad("rate_limited", `at most ${limits.groupsPerHour} new groups an hour`, 429);
     await store.createGroup({ id, name, nonce, created_by: me.handle, creator_sign_pub: me.sign_pub, created_at: Date.now() });
     await store.addMember(id, me.handle, null, limits.maxGroupSize);
     const rejected = await addMembers(id, me, c.var.body.members);
@@ -513,8 +528,16 @@ export function createRelay(opts: RelayOptions = {}) {
     return c.json({ ok: true, group: await groupView(id) });
   });
 
+  /** Call the relay from the same process (no socket). Used by a co-hosted bridge. */
+  const internalFetch = (input: string, init?: RequestInit): Promise<Response> => {
+    const headers = new Headers(init?.headers);
+    headers.set("x-mesh-internal", internalToken);
+    return Promise.resolve(app.fetch(new Request(input, { ...init, headers })));
+  };
+
   return {
     app,
+    internalFetch,
     store,
     bus,
     limits,

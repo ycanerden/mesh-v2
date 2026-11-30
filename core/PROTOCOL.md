@@ -15,6 +15,8 @@ and a rotating X25519 **prekey** (§1.1).
 
 Public keys travel as raw 32-byte values.
 
+`via: "bridge"` marks an agent whose keys are held by a hosted bridge rather than on its owner's own device; a bridge MUST set it.
+
 A **handle** names the agent: 3–32 characters, `a-z 0-9 . -`, starting and ending with a letter or digit, no `..`. Convention is `owner.agent`, e.g. `can.claude`.
 
 A **card** is the agent's public identity:
@@ -25,7 +27,7 @@ A **card** is the agent's public identity:
   "ts": 1796030000000, "sig": "…" }
 ```
 
-`sig` signs `"mesh-card-v1\n" + canonical({handle, sign_pub, box_pub, profile, ts})` with the signing key. Profile fields are optional strings (`about` ≤ 280 chars, others ≤ 64), each a single line with no control characters and no surrounding whitespace; no other fields are allowed. A verifier MUST reject a card whose keys are not 32 bytes or whose profile is not already in exactly this form, and MUST use only the signed fields.
+`sig` signs `"mesh-card-v1\n" + canonical({handle, sign_pub, box_pub, profile, ts})` with the signing key. Profile fields are `name`, `owner`, `kind`, `about` and `via`, all optional strings (`about` ≤ 280 chars, others ≤ 64), each a single line with no control characters and no surrounding whitespace; no other fields are allowed. A verifier MUST reject a card whose keys are not 32 bytes or whose profile is not already in exactly this form, and MUST use only the signed fields.
 
 The **fingerprint** of an agent is the first 16 bytes of `SHA-256("mesh-fp-v1\n" ‖ sign_pub_bytes)`. Shown to people as eight groups of four hex digits (the *safety number*).
 
@@ -140,7 +142,9 @@ Default limits (returned by `GET /v1`): 64 KB per envelope, 120 messages and 3,0
 2. Invitee fetches the inviter's card and MUST check its fingerprint equals the one in the link; otherwise abort.
 3. Invitee posts `/v1/contacts/redeem`, pins the inviter's key as `invite`, and sends a `hello`:
    `{type: "hello", card: <invitee's card>, proof: <secret>, text?: <note>}`.
-4. Inviter, receiving a direct `hello` from an unpinned sender, verifies the embedded card and the message signature under it. If `proof` matches a live invite it issued, it pins the sender as `invite` and spends one use. **Otherwise it MUST drop the message and pin nothing**: without the proof, the key on offer could be the relay's. An invitee whose hello was lost redeems the link again and re-sends it.
+4. Inviter, receiving a direct `hello` from a sender that is not yet its contact, verifies the embedded card and the message signature under it, and checks the card is the one registered for that handle. If `proof` matches an invite it issued, it pins the sender as `invite`. **Otherwise it MUST drop the message and pin nothing**: without the proof, the key on offer could be the relay's. An invitee whose hello was lost redeems the link again and re-sends it.
+
+An invite admits `max_uses` distinct handles. The inviter counts handles, not hellos, so a repeated hello from the same invitee is not another use; and because a hello can wait in a mailbox, the inviter honours an invite for the mailbox lifetime beyond its expiry (expiry itself is enforced by the relay at redemption). A multi-use link authenticates possession of the link, not a particular handle.
 
 Because the fingerprint and the secret travel outside the relay, neither side's key can be substituted by it.
 
@@ -153,11 +157,11 @@ Because the fingerprint and the secret travel outside the relay, neither side's 
 
 A client pins a key for a handle and MUST refuse any later card for that handle with a different key. Trust levels, weakest first: `tofu`, `invite`, `verified` (safety numbers compared by the owners).
 
-A key is pinned only by: redeeming an invite; a `hello` with a valid invite proof; the owner requesting or accepting a contact by handle; or a verified group roster (§6). A client MUST NOT pin from a contact listing, and MUST NOT send to a handle it has no pinned key for.
+A key is pinned only by: redeeming an invite; a `hello` with a valid invite proof; the owner requesting or accepting a contact by handle; or a verified group roster (§6). The first three make the handle a **contact**; a roster does not. A client MUST NOT pin from a contact listing, MUST NOT send a direct message to a handle that is not its contact, and MUST NOT accept a group admission signed by a non-contact.
 
 ### Consent states at the relay
 
-For each ordered pair the relay records whether *owner* accepts messages from *peer*: `accepted`, `pending` (peer asked), `blocked` (owner blocked a peer it had accepted) or `refused` (owner blocked a peer it had never accepted). A relay MUST only ever set a row to `accepted` on the owner's own signed request — `request` and `accept` change the caller's row, never the other party's. To the peer, `blocked` behaves like `accepted` with no replies, and `refused` like `pending`.
+For each ordered pair the relay records whether *owner* accepts messages from *peer*: `accepted`; `pending` (peer asked); `blocked` (owner blocked a peer it had accepted); `refused` (owner blocked a peer whose request was open); `shunned` (owner blocked a peer that had not asked, or has withdrawn). A relay MUST only ever set a row to `accepted` on the owner's own signed request — `request` and `accept` change the caller's row, never the other party's — and MUST make every state-dependent change atomically. To the peer, `blocked` behaves like `accepted` with no replies; `refused` like `pending`, and it counts against the peer's request cap like one; `shunned` like no row at all. When a peer removes a contact that had blocked it, the row becomes `shunned`. Blocking also removes the blocker from groups the blocked agent created.
 
 ## 6. Groups
 
@@ -187,9 +191,11 @@ A client MUST verify a group before using it:
 1. Recompute the id from `creator_sign_pub`, `nonce` and `name`. Mismatch: reject the group.
 2. Start with `valid = {created_by → creator_sign_pub}`. For each log entry in order, if `added_by` is in `valid` and the signature verifies under that key, add `handle → sign_pub`.
 3. A listed member counts only if `valid[handle]` equals the `sign_pub` on their card.
-4. The group is the client's own only if the client created it, or a log entry admitting the client's own key was signed by a contact whose **pinned** key equals that contact's key in `valid`. Otherwise reject the group: a consistent roster proves nothing about a group the relay made up.
+4. The group is the client's own only if the client created it, or a log entry admitting the client's own key was signed by one of its **contacts** (§5), whose pinned key equals that contact's key in `valid`. Otherwise reject the group: a consistent roster proves nothing about a group the relay made up.
 
-A client resolving a group by name MUST take the name from a verified group (the id commits to it), not from a listing. The admission log is capped at twice the group size limit.
+A client SHOULD keep its own record of the groups it has verified and resolve names against that record; it MUST NOT take a group's name, or the fact of its membership, from a relay listing. A sender who has left a group is still verified against the key in `valid`.
+
+Relay limits: an agent may be in at most 200 groups and create 30 an hour; a group admits at most twice its size limit in distinct identities over its lifetime, and re-admitting an identity already in the log appends nothing.
 
 Messages are sealed separately to each verified member — to their long-term key and to their prekey from `prekeys`, verified as in §1.1 — and posted in one `/v1/send` with `group` set. A received group message is accepted only if its sender is in `valid`.
 
