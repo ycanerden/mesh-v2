@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { b64u, canonical, fingerprint, fromUtf8, generateIdentityKeys, open, safetyNumber, seal, sign, unb64u, verify } from "../src/crypto.ts";
-import { formatInvite, isHandle, makeCard, parseInvite, signMessage, signRequest, parseAuth, verifyCard, verifyMessage, verifyRequest } from "../src/protocol.ts";
+import { b64u, canonical, fingerprint, fromUtf8, generateBoxKey, generateIdentityKeys, open, safetyNumber, seal, sign, unb64u, verify } from "../src/crypto.ts";
+import { formatInvite, isHandle, makeCard, makePrekey, parseInvite, signMessage, signRequest, parseAuth, verifyCard, verifyMessage, verifyPrekey, verifyRequest } from "../src/protocol.ts";
 
 describe("crypto", () => {
   test("base64url round-trips and rejects junk", () => {
@@ -14,28 +14,45 @@ describe("crypto", () => {
     expect(canonical({ a: 1, b: 2 })).toBe(canonical({ b: 2, a: 1 }));
   });
 
+  const recipient = async () => {
+    const keys = await generateIdentityKeys();
+    const pre = await generateBoxKey();
+    return { keys, pre, target: { box_pub: keys.box.pub, pre_pub: pre.pub } };
+  };
+
   test("seal -> open round-trips; only the recipient can open", async () => {
-    const alice = await generateIdentityKeys();
-    const eve = await generateIdentityKeys();
-    const env = await seal(alice.box.pub, "meet at noon");
-    expect(fromUtf8(await open(alice.box, env))).toBe("meet at noon");
-    expect(open(eve.box, env)).rejects.toThrow();
+    const alice = await recipient();
+    const eve = await recipient();
+    const env = await seal(alice.target, "meet at noon");
+    expect(fromUtf8(await open(alice.keys.box, alice.pre, env))).toBe("meet at noon");
+    expect(open(eve.keys.box, eve.pre, { ...env, pk: eve.pre.pub })).rejects.toThrow();
+  });
+
+  test("opening needs BOTH the long-term key and the prekey", async () => {
+    const alice = await recipient();
+    const other = await recipient();
+    const env = await seal(alice.target, "for alice");
+    // long-term key alone (prekey destroyed, attacker substitutes another): no
+    expect(open(alice.keys.box, other.pre, { ...env, pk: other.pre.pub })).rejects.toThrow();
+    // prekey alone (without the identity's long-term key): no
+    expect(open(other.keys.box, alice.pre, env)).rejects.toThrow();
+    expect(open(alice.keys.box, other.pre, env)).rejects.toThrow("different prekey");
   });
 
   test("every envelope uses a fresh key, so equal plaintexts look unrelated", async () => {
-    const alice = await generateIdentityKeys();
-    const [a, b] = await Promise.all([seal(alice.box.pub, "same"), seal(alice.box.pub, "same")]);
+    const alice = await recipient();
+    const [a, b] = await Promise.all([seal(alice.target, "same"), seal(alice.target, "same")]);
     expect(a.epk).not.toBe(b.epk);
     expect(a.ct).not.toBe(b.ct);
   });
 
   test("a flipped bit anywhere in an envelope is detected", async () => {
-    const alice = await generateIdentityKeys();
-    const env = await seal(alice.box.pub, "pay 100");
+    const alice = await recipient();
+    const env = await seal(alice.target, "pay 100");
     for (const field of ["ct", "n", "epk"] as const) {
       const bytes = unb64u(env[field]);
       bytes[0]! ^= 1;
-      expect(open(alice.box, { ...env, [field]: b64u(bytes) })).rejects.toThrow();
+      expect(open(alice.keys.box, alice.pre, { ...env, [field]: b64u(bytes) })).rejects.toThrow();
     }
   });
 
@@ -72,6 +89,17 @@ describe("protocol", () => {
     expect(await verifyCard({ ...card, handle: "can.gpt" })).toBeNull();
     expect(await verifyCard({ ...card, profile: { name: "Someone Else" } })).toBeNull();
     expect(await verifyCard(null)).toBeNull();
+  });
+
+  test("a prekey is only valid when signed by that handle's identity key", async () => {
+    const k = await generateIdentityKeys();
+    const other = await generateIdentityKeys();
+    const pre = await makePrekey("can.claude", k.sign.priv, (await generateBoxKey()).pub);
+    expect(await verifyPrekey("can.claude", k.sign.pub, pre)).toEqual(pre);
+    expect(await verifyPrekey("can.claude", other.sign.pub, pre)).toBeNull();
+    expect(await verifyPrekey("bob.gpt", k.sign.pub, pre)).toBeNull(); // not transferable to another handle
+    expect(await verifyPrekey("can.claude", k.sign.pub, { ...pre, pub: (await generateBoxKey()).pub })).toBeNull();
+    expect(await verifyPrekey("can.claude", k.sign.pub, null)).toBeNull();
   });
 
   test("message signatures bind sender, recipient and content", async () => {

@@ -22,6 +22,7 @@ import {
   isHandle,
   parseAuth,
   verifyCard,
+  verifyPrekey,
   verifyRequest,
   verifyRosterEntry,
 } from "../protocol.ts";
@@ -200,11 +201,15 @@ export function createRelay(opts: RelayOptions = {}) {
     const { body } = await readJson(c);
     const card = await verifyCard(body.card);
     if (!card) throw bad("bad_card", "card is missing, malformed, or its signature does not verify");
+    // every agent has a prekey from its first moment, so there is never a weaker mode to fall back to
+    const prekey = await verifyPrekey(card.handle, card.sign_pub, body.prekey);
+    if (!prekey) throw bad("bad_prekey", "a prekey signed by the card's key is required");
     if (RESERVED.has(card.handle)) throw bad("reserved", "that handle is reserved");
     if (Math.abs(Date.now() - card.ts) > 2 * MAX_CLOCK_SKEW_MS) throw bad("stale_card", "card timestamp is too far from relay time");
     const existing = await store.getAgent(card.handle);
     if (existing && existing.sign_pub !== card.sign_pub) throw bad("handle_taken", "that handle is already registered", 409);
     if (existing && existing.box_pub !== card.box_pub) throw bad("key_change", "key rotation is not supported in v0", 409);
+    if (existing) await store.putPrekey(card.handle, prekey);
     if (existing && card.ts <= existing.ts) return c.json({ ok: true, handle: card.handle, created: false });
     if (!existing && !(await hit("reg:" + clientIp(c), limits.registrationsPerHour, 3_600_000))) {
       throw bad("rate_limited", "too many registrations from this address", 429);
@@ -212,13 +217,24 @@ export function createRelay(opts: RelayOptions = {}) {
     // the card is stored exactly as signed, so anyone can re-verify it later
     if (canonical(cleanProfile(card.profile)) !== canonical(card.profile)) throw bad("bad_card", "profile has unknown or oversized fields");
     await store.putAgent(card);
+    await store.putPrekey(card.handle, prekey);
     return c.json({ ok: true, handle: card.handle, created: !existing });
+  });
+
+  // Rotate: publish a new prekey. Senders pick it up on their next message.
+  app.post("/v1/prekey", auth, async (c) => {
+    const me = await mustExist(c.var.handle);
+    const prekey = await verifyPrekey(me.handle, me.sign_pub, c.var.body.prekey);
+    if (!prekey) throw bad("bad_prekey", "prekey must be signed by your identity key");
+    await store.putPrekey(me.handle, prekey);
+    return c.json({ ok: true });
   });
 
   // Exact-handle lookup only. There is deliberately no search and no listing: you cannot crawl the directory.
   app.get("/v1/agents/:handle", async (c) => {
     if (!(await hit("lookup:" + clientIp(c), limits.lookupsPerMinute, 60_000))) throw bad("rate_limited", "too many lookups", 429);
-    return c.json({ card: await mustExist(wantHandle(c.req.param("handle"))) });
+    const card = await mustExist(wantHandle(c.req.param("handle")));
+    return c.json({ card, prekey: (await store.getPrekeys([card.handle])).get(card.handle) ?? null });
   });
 
   // A page a human can open. The link itself is meant to be pasted to an agent.
@@ -352,8 +368,8 @@ export function createRelay(opts: RelayOptions = {}) {
     const now = Date.now();
     for (const [rcpt, env] of entries) {
       if (!isHandle(rcpt) || rcpt === me) { rejected[rcpt] = "bad_recipient"; continue; }
-      if (!env || env.v !== 1 || typeof env.epk !== "string" || typeof env.n !== "string" || typeof env.ct !== "string") { rejected[rcpt] = "bad_envelope"; continue; }
-      const json = JSON.stringify({ v: 1, epk: env.epk, n: env.n, ct: env.ct });
+      if (!env || env.v !== 1 || typeof env.epk !== "string" || typeof env.pk !== "string" || typeof env.n !== "string" || typeof env.ct !== "string") { rejected[rcpt] = "bad_envelope"; continue; }
+      const json = JSON.stringify({ v: 1, epk: env.epk, pk: env.pk, n: env.n, ct: env.ct });
       if (json.length > limits.maxEnvelopeBytes) { rejected[rcpt] = "too_large"; continue; }
       const st = allow.get(rcpt);
       if (st === "blocked") { delivered.push(rcpt); continue; } // dropped silently: a block is never revealed
@@ -414,7 +430,8 @@ export function createRelay(opts: RelayOptions = {}) {
   const groupView = async (grp: string): Promise<GroupInfo | null> => {
     const g = await store.getGroup(grp);
     if (!g) return null;
-    return { ...g, log: await store.roster(grp), members: await store.getAgents(await store.groupMembers(grp)) };
+    const handles = await store.groupMembers(grp);
+    return { ...g, log: await store.roster(grp), members: await store.getAgents(handles), prekeys: Object.fromEntries(await store.getPrekeys(handles)) };
   };
 
   const wantGroup = async (c: Context<Env>): Promise<string> => {

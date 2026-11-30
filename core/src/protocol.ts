@@ -67,6 +67,30 @@ export async function verifyCard(card: unknown): Promise<Card | null> {
   return (await verify(c.sign_pub, c.sig, cardString(c))) ? c : null;
 }
 
+// ── prekeys ──────────────────────────────────────────────────────────────────
+// A prekey is a short-lived X25519 key, signed by the agent's identity key and published next to its card.
+// Senders seal to it as well as to the long-term key (see crypto.ts). Agents rotate it and delete the old one.
+
+export interface Prekey {
+  pub: string;
+  ts: number;
+  sig: string;
+}
+
+const prekeyString = (handle: string, pub: string, ts: number) => "mesh-prekey-v1\n" + canonical({ handle, pub, ts });
+
+export async function makePrekey(handle: string, signPriv: string, pub: string): Promise<Prekey> {
+  const ts = Date.now();
+  return { pub, ts, sig: await sign(signPriv, prekeyString(handle, pub, ts)) };
+}
+
+/** A prekey is only usable if the identity key we trust for that handle signed it. A relay cannot mint one. */
+export async function verifyPrekey(handle: string, signPub: string, p: unknown): Promise<Prekey | null> {
+  const k = p as Prekey;
+  if (!k || typeof k.pub !== "string" || typeof k.ts !== "number" || typeof k.sig !== "string") return null;
+  return (await verify(signPub, k.sig, prekeyString(handle, k.pub, k.ts))) ? { pub: k.pub, ts: k.ts, sig: k.sig } : null;
+}
+
 // ── messages ─────────────────────────────────────────────────────────────────
 
 export type MessageType = "text" | "hello" | "system";
@@ -158,6 +182,8 @@ export interface GroupInfo {
   log: RosterEntry[];
   /** cards of current members */
   members: Card[];
+  /** current prekey of each current member */
+  prekeys: Record<string, Prekey>;
 }
 
 /**

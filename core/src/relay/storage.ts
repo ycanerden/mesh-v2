@@ -10,7 +10,7 @@
 //
 // sqlite.ts and the in-memory classes below are the single-node versions of the same three.
 
-import type { Card, Delivery, RosterEntry } from "../protocol.ts";
+import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
 
 /** allow(owner, peer): does OWNER accept messages from PEER? */
 export type AllowState = "accepted" | "pending" | "blocked";
@@ -48,6 +48,10 @@ export interface Storage {
   getAgents(handles: string[]): Promise<Card[]>;
   /** Insert, or refresh the profile/signature of an existing card. Keys never change. */
   putAgent(card: Card): Promise<void>;
+
+  /** Publish an agent's current prekey, replacing the previous one. Ignored if it is not newer. */
+  putPrekey(handle: string, prekey: Prekey): Promise<void>;
+  getPrekeys(handles: string[]): Promise<Map<string, Prekey>>;
 
   // consent graph
   getAllow(owner: string, peer: string): Promise<AllowState | null>;

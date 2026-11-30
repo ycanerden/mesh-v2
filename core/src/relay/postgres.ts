@@ -4,7 +4,7 @@
 // database is no longer enough. Nothing here needs cross-recipient transactions.
 
 import { SQL } from "bun";
-import type { Card, Delivery, RosterEntry } from "../protocol.ts";
+import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
 import type { AllowRow, AllowState, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
 
 const SCHEMA = `
@@ -16,6 +16,12 @@ const SCHEMA = `
     card_ts    BIGINT NOT NULL,
     card_sig   TEXT NOT NULL,
     created_at BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS prekeys (
+    handle TEXT PRIMARY KEY,
+    pub    TEXT NOT NULL,
+    ts     BIGINT NOT NULL,
+    sig    TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS allow (
     owner      TEXT NOT NULL,
@@ -127,6 +133,20 @@ export class PostgresStorage implements Storage {
       VALUES (${card.handle}, ${card.sign_pub}, ${card.box_pub}, ${JSON.stringify(card.profile)}, ${card.ts}, ${card.sig}, ${Date.now()})
       ON CONFLICT (handle) DO UPDATE SET profile = excluded.profile, card_ts = excluded.card_ts, card_sig = excluded.card_sig
       WHERE agents.sign_pub = excluded.sign_pub`;
+  }
+
+  async putPrekey(handle: string, k: Prekey) {
+    await this.sql`
+      INSERT INTO prekeys (handle, pub, ts, sig) VALUES (${handle}, ${k.pub}, ${k.ts}, ${k.sig})
+      ON CONFLICT (handle) DO UPDATE SET pub = excluded.pub, ts = excluded.ts, sig = excluded.sig WHERE excluded.ts > prekeys.ts`;
+  }
+
+  async getPrekeys(handles: string[]) {
+    const out = new Map<string, Prekey>();
+    if (!handles.length) return out;
+    const rows: Row[] = await this.sql`SELECT handle, pub, ts, sig FROM prekeys WHERE handle = ANY(${handles})`;
+    for (const r of rows) out.set(r.handle, { pub: r.pub, ts: Number(r.ts), sig: r.sig });
+    return out;
   }
 
   async getAllow(owner: string, peer: string) {

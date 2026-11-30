@@ -1,5 +1,6 @@
 // Local state for one agent identity. Everything private lives here, on the device, and nowhere else:
-//   identity.json   keys (0600)
+//   identity.json   long-term keys (0600)
+//   prekeys.json    rotating prekeys; old ones are deleted, which is what gives forward secrecy
 //   pins.json       the keys we have pinned for other agents
 //   invites.json    secrets of invites we have handed out
 //   history.jsonl   decrypted message log
@@ -19,6 +20,17 @@ export interface IdentityFile {
   profile: Profile;
   keys: IdentityKeys;
   created_at: number;
+}
+
+/** One of our own prekeys. The private half is deleted for good once the record is pruned. */
+export interface PrekeyRecord {
+  pub: string;
+  priv: string;
+  created_at: number;
+  /** has the relay accepted it as our current prekey? */
+  published: boolean;
+  /** set when a newer prekey replaced it; it is kept a while longer to open messages already in flight */
+  retired_at?: number;
 }
 
 /** How we came to trust a key. `invite` and `verified` are safe against a malicious relay; `tofu` is not. */
@@ -97,6 +109,15 @@ export class Store {
 
   deleteIdentity() {
     rmSync(this.path("identity.json"), { force: true });
+    rmSync(this.path("prekeys.json"), { force: true });
+  }
+
+  prekeys(): PrekeyRecord[] {
+    return this.readJson<PrekeyRecord[]>("prekeys.json", []);
+  }
+
+  savePrekeys(list: PrekeyRecord[]) {
+    this.writeJson("prekeys.json", list);
   }
 
   pins(): Record<string, Pin> {

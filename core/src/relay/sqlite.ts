@@ -1,7 +1,7 @@
 // Single-node Storage on SQLite (Bun's native driver). WAL mode, prepared statements throughout.
 
 import { Database } from "bun:sqlite";
-import type { Card, Delivery, RosterEntry } from "../protocol.ts";
+import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
 import type { AllowRow, AllowState, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
 
 type AgentRow = { handle: string; sign_pub: string; box_pub: string; profile: string; card_ts: number; card_sig: string };
@@ -31,6 +31,12 @@ export class SqliteStorage implements Storage {
         card_ts    INTEGER NOT NULL,
         card_sig   TEXT NOT NULL,
         created_at INTEGER NOT NULL
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS prekeys (
+        handle TEXT PRIMARY KEY,
+        pub    TEXT NOT NULL,
+        ts     INTEGER NOT NULL,
+        sig    TEXT NOT NULL
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS allow (
         owner      TEXT NOT NULL,
@@ -92,6 +98,11 @@ export class SqliteStorage implements Storage {
         `INSERT INTO agents (handle, sign_pub, box_pub, profile, card_ts, card_sig, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(handle) DO UPDATE SET profile = excluded.profile, card_ts = excluded.card_ts, card_sig = excluded.card_sig`,
       ),
+      prekey: db.query<Prekey, [string]>("SELECT pub, ts, sig FROM prekeys WHERE handle = ?"),
+      putPrekey: db.query(
+        `INSERT INTO prekeys (handle, pub, ts, sig) VALUES (?, ?, ?, ?)
+         ON CONFLICT(handle) DO UPDATE SET pub = excluded.pub, ts = excluded.ts, sig = excluded.sig WHERE excluded.ts > prekeys.ts`,
+      ),
       allow: db.query<{ state: AllowState }, [string, string]>("SELECT state FROM allow WHERE owner = ? AND peer = ?"),
       setAllow: db.query(
         `INSERT INTO allow (owner, peer, state, note, created_at) VALUES (?, ?, ?, ?, ?)
@@ -142,6 +153,19 @@ export class SqliteStorage implements Storage {
 
   async putAgent(card: Card) {
     this.q.putAgent.run(card.handle, card.sign_pub, card.box_pub, JSON.stringify(card.profile), card.ts, card.sig, Date.now());
+  }
+
+  async putPrekey(handle: string, k: Prekey) {
+    this.q.putPrekey.run(handle, k.pub, k.ts, k.sig);
+  }
+
+  async getPrekeys(handles: string[]) {
+    const out = new Map<string, Prekey>();
+    for (const h of handles) {
+      const r = this.q.prekey.get(h);
+      if (r) out.set(h, r);
+    }
+    return out;
   }
 
   async getAllow(owner: string, peer: string) {

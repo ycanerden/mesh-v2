@@ -11,7 +11,7 @@ import type { Card } from "../src/protocol.ts";
 const PG = process.env.MESH_TEST_PG;
 
 const card = (handle: string): Card => ({ handle, sign_pub: "S-" + handle, box_pub: "B-" + handle, profile: { name: handle }, ts: 1, sig: "sig" });
-const env = (rcpt: string, sender: string, id: string, group: string | null = null) => ({ rcpt, sender, id, group, env: JSON.stringify({ v: 1, epk: "e", n: "n", ct: id }), ts: Date.now() });
+const env = (rcpt: string, sender: string, id: string, group: string | null = null) => ({ rcpt, sender, id, group, env: JSON.stringify({ v: 1, epk: "e", pk: "p", n: "n", ct: id }), ts: Date.now() });
 
 function conformance(name: string, open: () => Promise<Storage>, close: (s: Storage) => Promise<void>) {
   describe(`Storage: ${name}`, () => {
@@ -27,6 +27,14 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       expect((await s.getAgents(["bbb", "nope", "aaa"])).map((c) => c.handle)).toEqual(["bbb", "aaa"]);
       await s.putAgent({ ...card("aaa"), profile: { name: "renamed" }, ts: 2, sig: "sig2" });
       expect(await s.getAgent("aaa")).toMatchObject({ profile: { name: "renamed" }, ts: 2, sign_pub: "S-aaa" });
+    });
+
+    test("prekeys: one current prekey per agent, replaced only by a newer one", async () => {
+      await s.putPrekey("aaa", { pub: "P1", ts: 10, sig: "s1" });
+      await s.putPrekey("aaa", { pub: "P2", ts: 20, sig: "s2" });
+      await s.putPrekey("aaa", { pub: "P0", ts: 5, sig: "s0" }); // an old one replayed
+      await s.putPrekey("bbb", { pub: "PB", ts: 1, sig: "sb" });
+      expect(Object.fromEntries(await s.getPrekeys(["aaa", "bbb", "zzz"]))).toEqual({ aaa: { pub: "P2", ts: 20, sig: "s2" }, bbb: { pub: "PB", ts: 1, sig: "sb" } });
     });
 
     test("consent graph", async () => {
@@ -63,7 +71,7 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       await s.enqueue([env("rcp", "aaa", "m1")], 10); // duplicate id from the same sender
       const box = await s.inbox("rcp", 100);
       expect(box.map((d) => `${d.from}/${d.id}`)).toEqual(["aaa/m1", "aaa/m2", "bbb/m1"]);
-      expect(box[0]!.env).toEqual({ v: 1, epk: "e", n: "n", ct: "m1" });
+      expect(box[0]!.env).toEqual({ v: 1, epk: "e", pk: "p", n: "n", ct: "m1" });
       expect(box.every((d) => typeof d.seq === "number" && typeof d.ts === "number")).toBe(true);
       expect((await s.inbox("rcp", 2)).length).toBe(2);
 

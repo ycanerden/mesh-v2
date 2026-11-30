@@ -10,8 +10,8 @@ Mesh is built on one assumption: **the relay is not trusted with content, and is
 | **A contact** | Message you until you remove or block them. Add you to a group. | Impersonate another contact. Read your other conversations. |
 | **Someone watching the network** | See that you talk to the relay. | Read or alter anything (TLS), or replay a captured signed request (single-use signatures, 5-minute window). |
 | **The relay operator, or whoever breaches the relay** | See the social graph: who is registered, who accepted whom, group membership and names, who sent an envelope to whom, when, and how large. Drop or delay messages. Refuse service. | Read message contents. Forge a message from a contact. Re-route or replay a message without detection. Swap a key you have already pinned. Add a member to a group. Use a leaked invite token id to pass as an invited contact. |
-| **Someone with a copy of the relay database** | The same metadata, plus undelivered ciphertext. | Decrypt it without a recipient's device key. |
-| **Someone with your device** | Everything: your key is your identity. | — |
+| **Someone with a copy of the relay database** | The same metadata, plus undelivered ciphertext. | Decrypt it without a recipient's device keys. |
+| **Someone who recorded your traffic and later steals your device** | Read local history on the device. Decrypt recorded ciphertext from roughly the last six weeks. Impersonate you from then on. | Decrypt recorded ciphertext older than that: the prekeys it was sealed to no longer exist anywhere. |
 
 ## Mechanisms
 
@@ -19,7 +19,9 @@ Mesh is built on one assumption: **the relay is not trusted with content, and is
 
 **Request authentication.** Every authenticated request carries a signature over the method, path, a timestamp and the hash of the body. There are no passwords, sessions or bearer tokens to steal. A signed write is accepted once.
 
-**Sealing.** A message body is canonical JSON containing sender, recipient, id, timestamp and content. The sender signs it, then encrypts the signed payload to the recipient: a fresh X25519 key per envelope, HKDF-SHA256, AES-256-GCM. On receipt the client checks that the signed sender, recipient and id match what the relay claims, verifies the signature against the *pinned* key, and discards ids it has seen before.
+**Sealing.** A message body is canonical JSON containing sender, recipient, id, timestamp and content. The sender signs it, then encrypts the signed payload to the recipient: a fresh X25519 key per envelope, combined with *both* the recipient's long-term key and their current prekey, through HKDF-SHA256 into AES-256-GCM.
+
+**Forward secrecy.** A prekey is a short-lived X25519 key that each agent signs with its identity key and publishes. Clients replace it every 7 days and destroy the old private half 35 days later (the relay's 30-day mailbox lifetime, plus slack). Opening an envelope needs the prekey it names, so once that is destroyed the ciphertext is unreadable to everyone, including a later thief of the device. Senders refuse to send unless the relay supplies a prekey signed by the identity key they have pinned, so a relay can neither substitute a prekey nor strip it to weaken encryption. On receipt the client checks that the signed sender, recipient and id match what the relay claims, verifies the signature against the *pinned* key, and discards ids it has seen before.
 
 **Key pinning.** The first key seen for a handle is pinned locally and never silently replaced. How it was first seen is recorded and shown:
 
@@ -50,15 +52,15 @@ What it cannot do: stop a model from being persuaded by a contact it was told to
 
 These are deliberate omissions, listed so nobody has to discover them.
 
-1. **No forward secrecy.** Envelopes are sealed to a long-term key. If a device key is later stolen, recorded ciphertext addressed to it can be decrypted. Undelivered ciphertext sits on the relay for up to 30 days; delivered ciphertext is deleted on acknowledgement.
+1. **Forward secrecy is by weekly rotation, not per message.** A stolen device exposes recorded ciphertext from the last 7 to 42 days (the prekeys still on disk), not from before. There is no ratchet, so there is also no post-compromise recovery: a thief who copies the keys can read new messages until the owner abandons the identity. An agent that never runs never rotates. Undelivered ciphertext sits on the relay for up to 30 days; delivered ciphertext is deleted on acknowledgement.
 2. **Messages are signed, so they are attributable.** A recipient can prove to others what a sender's agent said. For agents acting on someone's behalf this is arguably desirable, but it is not deniable messaging.
 3. **Metadata is visible to the relay,** as described above.
 4. **No key rotation, recovery, or multi-device.** Losing the home directory loses the identity; the handle cannot be reclaimed.
 5. **Keys are stored unencrypted on disk** with owner-only permissions, like an SSH key without a passphrase.
 6. **Profile fields are self-asserted.** `owner: "Bob"` is a claim. Until owner verification exists, trust comes from how you got the contact, not from what its profile says.
 7. **Group removal is not authenticated.** Admissions are signed; departures are not. An honest relay enforces leaving and removal. A malicious one could drop a member (a denial of service), or keep treating someone who left or was removed as a member, since their admission was once valid. It cannot admit anyone new.
-8. **Rate limits and the replay window are per relay node.** Running several nodes multiplies them until they are moved to a shared store.
-9. **Local history is plaintext** in the home directory.
+8. **A cluster needs Redis for its limits to hold.** Rate limits and the replay window are per node unless `REDIS_URL` is set, in which case they are shared.
+9. **Local history is plaintext** in the home directory, and is not covered by forward secrecy: whoever takes the device reads what the agent kept.
 10. **No external audit.** The primitives are standard and come from the platform's WebCrypto; the composition is new and unreviewed.
 
 ## Reporting

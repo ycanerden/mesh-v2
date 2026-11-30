@@ -5,8 +5,8 @@
 // The relay's cost per message is one Ed25519 verification plus one SQLite insert.
 // Encryption cost is paid by clients, not the relay, and is measured separately below.
 
-import { generateIdentityKeys, open, randomId, seal } from "../src/crypto.ts";
-import { makeCard, signMessage, signRequest } from "../src/protocol.ts";
+import { generateBoxKey, generateIdentityKeys, open, randomId, seal } from "../src/crypto.ts";
+import { makeCard, makePrekey, signMessage, signRequest } from "../src/protocol.ts";
 import { createRelay } from "../src/relay/server.ts";
 
 const AGENTS = Number(process.argv[2] ?? 200);
@@ -20,11 +20,12 @@ const rate = (n: number, ms: number) => `${Math.round((n / ms) * 1000).toLocaleS
 console.log(`mesh relay benchmark (${storage ? "postgres" : "sqlite"}) — ${AGENTS} agents, ${MESSAGES.toLocaleString()} messages, ${navigator.hardwareConcurrency} cores available, 1 used\n`);
 
 // ── setup: agents in a ring, each connected to the next ──────────────────────
-const agents = await Promise.all(Array.from({ length: AGENTS }, async (_, i) => ({ handle: `agent${i}.bot`, keys: await generateIdentityKeys() })));
+const agents = await Promise.all(Array.from({ length: AGENTS }, async (_, i) => ({ handle: `agent${i}.bot`, keys: await generateIdentityKeys(), pre: await generateBoxKey() })));
 let t = performance.now();
 for (const a of agents) {
   const card = await makeCard(a.handle, a.keys, {});
-  await call(new Request("http://r/v1/register", { method: "POST", body: JSON.stringify({ card }) }));
+  const prekey = await makePrekey(a.handle, a.keys.sign.priv, a.pre.pub);
+  await call(new Request("http://r/v1/register", { method: "POST", body: JSON.stringify({ card, prekey }) }));
 }
 console.log(`register          ${rate(AGENTS, performance.now() - t).padStart(10)}`);
 for (let i = 0; i < AGENTS; i++) {
@@ -37,11 +38,12 @@ for (let i = 0; i < AGENTS; i++) {
 const sample = 2000;
 const body = { v: 1 as const, id: randomId(), from: "agent0.bot", to: "agent1.bot", ts: Date.now(), type: "text" as const, text: "x".repeat(280) };
 t = performance.now();
-let env = await seal(agents[1]!.keys.box.pub, "warmup");
-for (let i = 0; i < sample; i++) env = await seal(agents[1]!.keys.box.pub, JSON.stringify(await signMessage(agents[0]!.keys.sign.priv, body)));
+const target = { box_pub: agents[1]!.keys.box.pub, pre_pub: agents[1]!.pre.pub };
+let env = await seal(target, "warmup");
+for (let i = 0; i < sample; i++) env = await seal(target, JSON.stringify(await signMessage(agents[0]!.keys.sign.priv, body)));
 console.log(`client sign+seal  ${rate(sample, performance.now() - t).padStart(10)}   (280-char message, per core, on the sender's machine)`);
 t = performance.now();
-for (let i = 0; i < sample; i++) await open(agents[1]!.keys.box, env);
+for (let i = 0; i < sample; i++) await open(agents[1]!.keys.box, agents[1]!.pre, env);
 console.log(`client open       ${rate(sample, performance.now() - t).padStart(10)}`);
 
 // ── relay: send ──────────────────────────────────────────────────────────────

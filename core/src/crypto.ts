@@ -2,7 +2,8 @@
 // Runs unchanged on Bun, Node >= 22, Deno and modern browsers.
 //
 //   identity   Ed25519 signing key + X25519 encryption key, generated on the device
-//   seal/open  ephemeral X25519 -> HKDF-SHA256 -> AES-256-GCM  (one fresh key per message)
+//   seal/open  ephemeral X25519 to the recipient's long-term key AND rotating prekey
+//              -> HKDF-SHA256 -> AES-256-GCM  (one fresh key per message)
 //   sign       Ed25519 over a domain-separated string
 //
 // The relay never sees a private key or a plaintext.
@@ -130,56 +131,85 @@ export function safetyNumber(fp: string): string {
 }
 
 // ── sealed envelopes ─────────────────────────────────────────────────────────
+// An envelope is sealed to TWO of the recipient's keys at once:
+//   - the long-term X25519 key on their card, which ties the envelope to their identity, and
+//   - their current prekey, a short-lived X25519 key they rotate and then delete.
+// Opening needs both private keys. Once a retired prekey is deleted, everything sealed to it is unreadable
+// for good, even to someone who later steals the device with its long-term key.
 
 export interface Sealed {
   v: 1;
-  /** ephemeral X25519 public key */
+  /** sender's ephemeral X25519 public key, fresh per envelope */
   epk: string;
+  /** which of the recipient's prekeys this is sealed to */
+  pk: string;
   /** AES-GCM nonce */
   n: string;
   /** ciphertext + tag */
   ct: string;
 }
 
-const SEAL_INFO = utf8("mesh-seal-v1");
-
-async function sealKey(shared: ArrayBuffer, epk: Uint8Array, rpk: Uint8Array, usage: KeyUsage): Promise<CryptoKey> {
-  const salt = new Uint8Array(epk.length + rpk.length);
-  salt.set(epk, 0);
-  salt.set(rpk, epk.length);
-  const ikm = await subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
-  return subtle.deriveKey(
-    { name: "HKDF", hash: "SHA-256", salt: buf(salt), info: buf(SEAL_INFO) },
-    ikm,
-    { name: "AES-GCM", length: 256 },
-    false,
-    [usage],
-  );
+/** The two public keys an envelope is sealed to. */
+export interface SealTarget {
+  box_pub: string;
+  pre_pub: string;
 }
 
-/** Encrypt to a recipient's X25519 public key. Only the holder of the matching private key can open it. */
-export async function seal(recipientBoxPub: string, plaintext: Bytes | string): Promise<Sealed> {
-  const rpk = unb64u(recipientBoxPub);
-  if (rpk.length !== 32) throw new Error("invalid recipient key");
+const SEAL_INFO = utf8("mesh-seal-v1");
+
+export async function generateBoxKey(): Promise<KeyPair> {
+  return exportPair((await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"])) as CryptoKeyPair);
+}
+
+function concat(...parts: Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let o = 0;
+  for (const p of parts) {
+    out.set(p, o);
+    o += p.length;
+  }
+  return out;
+}
+
+async function sealKey(ikm: Uint8Array, salt: Uint8Array, usage: KeyUsage): Promise<CryptoKey> {
+  const base = await subtle.importKey("raw", buf(ikm), "HKDF", false, ["deriveKey"]);
+  return subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: buf(salt), info: buf(SEAL_INFO) }, base, { name: "AES-GCM", length: 256 }, false, [usage]);
+}
+
+/** Encrypt to a recipient. Only someone holding both matching private keys can open it. */
+export async function seal(to: SealTarget, plaintext: Bytes | string): Promise<Sealed> {
+  const box = unb64u(to.box_pub);
+  const pre = unb64u(to.pre_pub);
+  if (box.length !== 32 || pre.length !== 32) throw new Error("invalid recipient key");
   const eph = (await subtle.generateKey({ name: "X25519" }, true, ["deriveBits"])) as CryptoKeyPair;
   const epk = new Uint8Array(await subtle.exportKey("raw", eph.publicKey));
-  const shared = await subtle.deriveBits({ name: "X25519", public: await boxPub(recipientBoxPub) }, eph.privateKey, 256);
-  const key = await sealKey(shared, epk, rpk, "encrypt");
+  const [dhPre, dhBox] = await Promise.all([
+    subtle.deriveBits({ name: "X25519", public: await boxPub(to.pre_pub) }, eph.privateKey, 256),
+    subtle.deriveBits({ name: "X25519", public: await boxPub(to.box_pub) }, eph.privateKey, 256),
+  ]);
+  const key = await sealKey(concat(u8(dhPre), u8(dhBox)), concat(epk, box, pre), "encrypt");
   const n = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const pt = typeof plaintext === "string" ? utf8(plaintext) : plaintext;
   const ct = await subtle.encrypt({ name: "AES-GCM", iv: buf(n), additionalData: buf(SEAL_INFO) }, key, buf(pt));
-  return { v: 1, epk: b64u(epk), n: b64u(n), ct: b64u(ct) };
+  return { v: 1, epk: b64u(epk), pk: to.pre_pub, n: b64u(n), ct: b64u(ct) };
 }
 
-/** Decrypt an envelope sealed to us. Throws if it was not sealed to this key or was tampered with. */
-export async function open(recipient: KeyPair, sealed: Sealed): Promise<Uint8Array> {
+/**
+ * Decrypt an envelope sealed to us. `prekey` must be the one named by `sealed.pk`.
+ * Throws if it was sealed to other keys or was tampered with.
+ */
+export async function open(box: KeyPair, prekey: KeyPair, sealed: Sealed): Promise<Uint8Array> {
   if (!sealed || sealed.v !== 1) throw new Error("unsupported envelope version");
+  if (sealed.pk !== prekey.pub) throw new Error("envelope is sealed to a different prekey");
   const epk = unb64u(sealed.epk);
   const n = unb64u(sealed.n);
   if (epk.length !== 32 || n.length !== 12) throw new Error("malformed envelope");
   const epkKey = await subtle.importKey("raw", buf(epk), { name: "X25519" }, false, []);
-  const shared = await subtle.deriveBits({ name: "X25519", public: epkKey }, await boxPriv(recipient.priv), 256);
-  const key = await sealKey(shared, epk, unb64u(recipient.pub), "decrypt");
+  const [dhPre, dhBox] = await Promise.all([
+    subtle.deriveBits({ name: "X25519", public: epkKey }, await boxPriv(prekey.priv), 256),
+    subtle.deriveBits({ name: "X25519", public: epkKey }, await boxPriv(box.priv), 256),
+  ]);
+  const key = await sealKey(concat(u8(dhPre), u8(dhBox)), concat(epk, unb64u(box.pub), unb64u(prekey.pub)), "decrypt");
   const pt = await subtle.decrypt({ name: "AES-GCM", iv: buf(n), additionalData: buf(SEAL_INFO) }, key, buf(unb64u(sealed.ct)));
   return new Uint8Array(pt);
 }

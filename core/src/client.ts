@@ -1,7 +1,8 @@
 // MeshClient — everything an agent needs to hold an identity and talk to other agents.
 // All cryptography happens here, on the device. The relay only ever receives sealed envelopes.
 
-import { fingerprint, fromUtf8, generateIdentityKeys, open, randomId, safetyNumber, seal } from "./crypto.ts";
+import { fingerprint, fromUtf8, generateBoxKey, generateIdentityKeys, open, randomId, safetyNumber, seal } from "./crypto.ts";
+import type { SealTarget } from "./crypto.ts";
 import {
   formatInvite,
   groupId,
@@ -9,17 +10,24 @@ import {
   isGroupId,
   isHandle,
   makeCard,
+  makePrekey,
   parseInvite,
   signMessage,
   signRequest,
   signRosterEntry,
   verifyCard,
   verifyMessage,
+  verifyPrekey,
   verifyRoster,
 } from "./protocol.ts";
-import type { Card, Delivery, GroupInfo, MessageBody, MessageType, Profile, RosterEntry, Sealed, SignedPayload } from "./protocol.ts";
+import type { Card, Delivery, GroupInfo, MessageBody, MessageType, Prekey, Profile, RosterEntry, Sealed, SignedPayload } from "./protocol.ts";
 import { Store } from "./store.ts";
-import type { IdentityFile, Pin, StoredMessage, Trust } from "./store.ts";
+import type { IdentityFile, Pin, PrekeyRecord, StoredMessage, Trust } from "./store.ts";
+
+/** A prekey is replaced after this long… */
+export const PREKEY_ROTATE_MS = 7 * 86_400_000;
+/** …and its private half is destroyed this long after that: the relay's 30-day mailbox lifetime, plus slack. */
+export const PREKEY_RETAIN_MS = 35 * 86_400_000;
 
 export class MeshError extends Error {
   code: string;
@@ -91,6 +99,7 @@ export class MeshClient {
   private fetchImpl: FetchLike;
   private seen: Set<string> | null = null;
   private groupCache = new Map<string, GroupState>();
+  private prekeyCache = new Map<string, { at: number; pub: string }>();
 
   private constructor(store: Store, id: IdentityFile, fetchImpl?: FetchLike) {
     this.store = store;
@@ -114,6 +123,7 @@ export class MeshClient {
     const client = new MeshClient(store, id, opts.fetch);
     // Keys go to disk before the handle is claimed: a crash in between must not leave a handle bound to a lost key.
     store.saveIdentity(id);
+    store.savePrekeys([{ ...(await generateBoxKey()), created_at: Date.now(), published: false }]);
     try {
       await client.register();
     } catch (e) {
@@ -138,9 +148,69 @@ export class MeshClient {
     return makeCard(this.id.handle, this.id.keys, this.id.profile);
   }
 
-  /** (Re-)publish our card. Idempotent; also how a profile change is pushed. */
+  /** (Re-)publish our card and current prekey. Idempotent; also how a profile change is pushed. */
   async register(): Promise<void> {
-    await this.api("POST", "/v1/register", { card: await this.card() }, false);
+    const list = this.store.prekeys();
+    const current = list.findLast((k) => !k.retired_at);
+    if (!current) throw new MeshError("no_prekey", `prekeys are missing from ${this.store.dir}; this identity cannot receive messages`);
+    const prekey = await makePrekey(this.id.handle, this.id.keys.sign.priv, current.pub);
+    await this.api("POST", "/v1/register", { card: await this.card(), prekey }, false);
+    current.published = true;
+    this.store.savePrekeys(list);
+  }
+
+  // ── forward secrecy ────────────────────────────────────────────────────────
+
+  /**
+   * Replace the current prekey when it is due (or when forced), and destroy the private halves of prekeys retired
+   * long enough ago. After that, nothing sealed to them can be read by anyone — including whoever holds this device.
+   */
+  async rotatePrekey(opts: { force?: boolean; now?: number } = {}): Promise<{ rotated: boolean; destroyed: number }> {
+    const now = opts.now ?? Date.now();
+    let list = this.store.prekeys();
+    const before = list.length;
+    list = list.filter((k) => !k.retired_at || now - k.retired_at < PREKEY_RETAIN_MS);
+    let current = list.findLast((k) => !k.retired_at);
+    let rotated = false;
+    if (!current || opts.force || now - current.created_at >= PREKEY_ROTATE_MS) {
+      if (current) current.retired_at = now;
+      current = { ...(await generateBoxKey()), created_at: now, published: false };
+      list.push(current);
+      rotated = true;
+    }
+    // The new private key is on disk before the relay hears of it, so we can always open what gets sealed to it.
+    if (rotated || list.length !== before) this.store.savePrekeys(list);
+    if (!current.published) {
+      await this.api("POST", "/v1/prekey", { prekey: await makePrekey(this.id.handle, this.id.keys.sign.priv, current.pub) });
+      current.published = true;
+      this.store.savePrekeys(list);
+    }
+    return { rotated, destroyed: before - (list.length - (rotated ? 1 : 0)) };
+  }
+
+  /** Decrypt an envelope with our long-term key and whichever of our prekeys it names. */
+  private async openEnvelope(env: Sealed): Promise<Uint8Array> {
+    const prekey = this.store.prekeys().find((k) => k.pub === env?.pk);
+    if (!prekey) throw new Error("sealed to a prekey this device has already destroyed");
+    return open(this.id.keys.box, prekey, env);
+  }
+
+  /**
+   * The two keys to seal to for a contact: their pinned long-term key and their current prekey.
+   * The prekey comes from the relay but must be signed by the pinned identity key, so the relay cannot supply its own.
+   */
+  private async targetFor(pin: Pin, offered?: unknown): Promise<SealTarget> {
+    const cached = this.prekeyCache.get(pin.handle);
+    if (offered === undefined && cached && Date.now() - cached.at < 10 * 60_000) return { box_pub: pin.box_pub, pre_pub: cached.pub };
+    if (offered === undefined) {
+      offered = (await this.api<{ prekey: Prekey | null }>("GET", `/v1/agents/${pin.handle}`, undefined, false)).prekey;
+    }
+    const prekey = await verifyPrekey(pin.handle, pin.sign_pub, offered);
+    if (!prekey) {
+      throw new MeshError("no_prekey", `SECURITY: the relay did not return a valid forward-secrecy key for ${pin.handle}. Refusing to send.`);
+    }
+    this.prekeyCache.set(pin.handle, { at: Date.now(), pub: prekey.pub });
+    return { box_pub: pin.box_pub, pre_pub: prekey.pub };
   }
 
   async whoami() {
@@ -204,8 +274,10 @@ export class MeshClient {
   private async keyFor(handle: string): Promise<Pin> {
     const pinned = this.store.pins()[handle];
     if (pinned) return pinned;
-    const { card } = await this.api<{ card: Card }>("GET", `/v1/agents/${handle}`, undefined, false);
-    return this.pin(card, "tofu", handle);
+    const { card, prekey } = await this.api<{ card: Card; prekey: Prekey | null }>("GET", `/v1/agents/${handle}`, undefined, false);
+    const pin = await this.pin(card, "tofu", handle);
+    await this.targetFor(pin, prekey).catch(() => {}); // warm the cache; a bad prekey is reported when sending
+    return pin;
   }
 
   /** Mark a contact as verified after the two owners compared safety numbers out of band. */
@@ -299,7 +371,7 @@ export class MeshClient {
       let note: string | undefined;
       if (r.note) {
         try {
-          const p = JSON.parse(fromUtf8(await open(this.id.keys.box, r.note))) as SignedPayload;
+          const p = JSON.parse(fromUtf8(await this.openEnvelope(r.note))) as SignedPayload;
           const body = JSON.parse(p.b) as MessageBody;
           if (body.from === r.handle && body.to === this.id.handle && (await verifyMessage(r.card.sign_pub, p))) note = body.text;
         } catch {}
@@ -316,28 +388,31 @@ export class MeshClient {
   }
 
   private async sealFor(pin: Pin, body: MessageBody): Promise<Sealed> {
-    return seal(pin.box_pub, JSON.stringify(await signMessage(this.id.keys.sign.priv, body)));
+    return seal(await this.targetFor(pin), JSON.stringify(await signMessage(this.id.keys.sign.priv, body)));
   }
 
   private async sendBody(to: string, content: Partial<MessageBody> & { type: MessageType }): Promise<SendResult> {
     let chat = to;
-    let recipients: Pin[];
+    const recipients: { handle: string; target: SealTarget }[] = [];
     let groupName: string | undefined;
     if (isGroupId(to)) {
-      const { cards, group } = await this.groupInfo(to, true);
+      const { cards, group, prekeys } = await this.groupInfo(to, true);
       groupName = group.name;
-      recipients = [];
-      for (const card of cards) if (card.handle !== this.id.handle) recipients.push(await this.pin(card, "tofu"));
+      for (const card of cards) {
+        if (card.handle === this.id.handle) continue;
+        const pin = await this.pin(card, "tofu");
+        recipients.push({ handle: pin.handle, target: await this.targetFor(pin, prekeys[pin.handle] ?? null) });
+      }
       if (recipients.length === 0) throw new MeshError("empty_group", "nobody else is in that group");
     } else {
       chat = to.toLowerCase().replace(/^@/, "");
       if (!isHandle(chat)) throw new MeshError("bad_target", `"${to}" is not a handle or group id`);
-      recipients = [await this.keyFor(chat)];
+      recipients.push({ handle: chat, target: await this.targetFor(await this.keyFor(chat)) });
     }
     const body = await this.body(chat, content);
     const signed = JSON.stringify(await signMessage(this.id.keys.sign.priv, body));
     const envelopes: Record<string, Sealed> = {};
-    await Promise.all(recipients.map(async (r) => (envelopes[r.handle] = await seal(r.box_pub, signed))));
+    await Promise.all(recipients.map(async (r) => (envelopes[r.handle] = await seal(r.target, signed))));
     const res = await this.api<SendResult>("POST", "/v1/send", { id: body.id, group: isGroupId(chat) ? chat : undefined, envelopes });
     if (res.delivered.length === 0) {
       const reason = Object.values(res.rejected)[0] ?? "rejected";
@@ -384,6 +459,7 @@ export class MeshClient {
    */
   async receive(opts: { wait?: number } = {}): Promise<ReceiveResult> {
     const wait = Math.max(0, Math.floor(opts.wait ?? 0));
+    await this.rotatePrekey().catch(() => {}); // keeps the rotation schedule without anyone having to remember it
     const res = await this.api<{ messages: Delivery[]; pending_requests: number }>("GET", `/v1/inbox${wait ? `?wait=${wait}` : ""}`);
     const out: ReceiveResult = { messages: [], pending_requests: res.pending_requests, dropped: [] };
     if (res.messages.length) this.loadSeen();
@@ -404,7 +480,7 @@ export class MeshClient {
   }
 
   private async openDelivery(d: Delivery): Promise<StoredMessage | null> {
-    const payload = JSON.parse(fromUtf8(await open(this.id.keys.box, d.env))) as SignedPayload;
+    const payload = JSON.parse(fromUtf8(await this.openEnvelope(d.env))) as SignedPayload;
     if (typeof payload?.b !== "string" || typeof payload?.s !== "string") throw new Error("malformed payload");
     const body = JSON.parse(payload.b) as MessageBody;
 
@@ -522,6 +598,7 @@ export class MeshClient {
       at: Date.now(),
       cards,
       valid,
+      prekeys: g.prekeys ?? {},
       group: { id: g.id, name: g.name, created_by: g.created_by, members: cards.map((c) => c.handle), unverified },
     };
     this.groupCache.set(id, entry);
@@ -595,4 +672,6 @@ interface GroupState {
   cards: Card[];
   /** everyone ever validly admitted: handle -> signing key */
   valid: Map<string, string>;
+  /** current prekeys as served by the relay; each is verified against the member's signing key before use */
+  prekeys: Record<string, Prekey>;
 }
