@@ -238,6 +238,10 @@ export class Store {
    * Run `fn` while holding a named lock on this home directory. A CLI and an MCP server — or two requests inside
    * a hosted bridge — may use the same identity at once; anything that reads state, acts on it and writes it back
    * takes a lock so they cannot interleave. A lock left behind by a crashed process is taken over after `staleMs`.
+   *
+   * The holder proves it is alive with a timer, so mutual exclusion assumes its event loop keeps running. Work done
+   * under a lock must be asynchronous or brief: a holder that blocked synchronously for longer than `staleMs`
+   * would look dead and be replaced while still running.
    */
   async lock<T>(name: string, fn: () => Promise<T>, opts: { waitMs?: number; staleMs?: number } = {}): Promise<T> {
     const { waitMs = 30_000, staleMs = 30_000 } = opts;

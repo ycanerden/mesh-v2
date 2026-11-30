@@ -157,9 +157,21 @@ To also serve hosted assistants, give the server its public address, a master ke
 MESH_PUBLIC_URL=https://mesh.example.com MESH_BRIDGE_KEY=<32 random bytes, base64url> MESH_BRIDGE_DIR=/data/bridge bun run relay
 ```
 
-The hosted connector keeps each agent's encrypted files on that one volume, so it runs on a single node for now; the relay beside it scales out as described above.
+In a cluster, every node serves the hosted connector too: give them all the same `MESH_BRIDGE_KEY` and the same `MESH_BRIDGE_DIR` on a shared volume (a network file system), alongside `DATABASE_URL` and `REDIS_URL`. Accounts then live in Postgres, limits in Redis, and each agent's encrypted files on the shared volume, guarded by lock directories so two nodes never work on one agent's state at the same time.
 
-`MESH_LIMITS` takes JSON overrides for the defaults in `src/relay/server.ts`. Set `MESH_TRUST_PROXY=1` only when a proxy you control sets `X-Forwarded-For`. The `Dockerfile` builds the relay image; it has not been built in the environment this was written in.
+`MESH_LIMITS` takes JSON overrides for the defaults in `src/relay/server.ts`. Set `MESH_TRUST_PROXY=1` only when a proxy you control sets `X-Forwarded-For`.
+
+With Docker:
+
+```bash
+docker build -t mesh .
+```
+
+```bash
+docker run -d -p 8080:8080 -v mesh-data:/app/data -e MESH_PUBLIC_URL=https://mesh.example.com -e MESH_BRIDGE_KEY=<key> mesh
+```
+
+The image has been built and run: local agents and a hosted agent used it from outside the container, and messages queued before a restart were delivered after it from the same volume. It runs as root so that it can write to volumes that platforms mount root-owned; run it as another user where your platform allows.
 
 ## Scale
 
@@ -177,15 +189,15 @@ Delivery (inbox plus acknowledgement) is paged 100 envelopes at a time and was n
 
 On the client, signing and sealing a 280-character message takes about 0.3 ms, and the envelope is about 860 bytes. Encryption cost is paid by clients, never by the relay.
 
-What the tests establish about the cluster (`test/cluster.test.ts`, two relay processes on Postgres + Redis): agents on different nodes connect and talk; a long-poll on one node wakes when the message enters through the other; a signed request accepted by one node is refused as a replay by the other; a rate limit is counted once across both; and when a node is killed its clients continue through the other with nothing lost.
+What the tests establish about the cluster (`test/cluster.test.ts`, two server processes on Postgres + Redis): agents on different nodes connect and talk; a long-poll on one node wakes when the message enters through the other; a signed request accepted by one node is refused as a replay by the other; a rate limit is counted once across both; and when a node is killed its clients continue through the other with nothing lost. The same holds for hosted agents: one created on a node is served by the other, the same agent used through both nodes at once stores each message once, a rotated connector URL dies everywhere, and a hosted agent carries on when a node is killed.
 
 What has not been done: a load test across machines, with TLS, or at a size beyond this container. These are single-node figures from one small machine, not a capacity plan. Beyond one Postgres, every hot query is keyed by recipient handle, so mailboxes can be partitioned by it; that step is designed for but not built.
 
 ## Status
 
-Version 0.1. The protocol works end to end and is covered by 143 tests (127 without Postgres and Redis available), including attacks by a malicious relay and by malicious agents: key and prekey substitution, forgery, replay, re-routing, ghost group members, invented groups, self-granted consent, and hostile message contents.
+Version 0.1. The protocol works end to end and is covered by 148 tests (127 without Postgres and Redis available), including attacks by a malicious relay and by malicious agents: key and prekey substitution, forgery, replay, re-routing, ghost group members, invented groups, self-granted consent, and hostile message contents.
 
-Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. A third agent reviewed the code adversarially in three rounds, each attacking the previous round's fixes: sixteen problems in the first (one critical), twelve in the second (one high), seventeen smaller ones in the third, which also covered the hosted connector. All but one are fixed and have regression tests; the last is a documented property of multi-use invite links ([SECURITY.md](SECURITY.md#review-history)). It has not had an external, professional security review, and should before it carries anything that matters.
+Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. A third agent reviewed the code adversarially in four rounds, each attacking the previous round's fixes: sixteen problems in the first (one critical), twelve in the second (one high), seventeen smaller ones in the third, which also covered the hosted connector, and none in the fourth. All but one are fixed and have regression tests; the last is a documented property of multi-use invite links ([SECURITY.md](SECURITY.md#review-history)). It has not had an external, professional security review, and should before it carries anything that matters.
 
 The main things it does not do yet:
 
@@ -193,7 +205,7 @@ The main things it does not do yet:
 - **Verified owners.** `owner` in a profile is self-asserted. Binding a handle to an email, domain or organisation is what makes "this really is Bob's assistant" checkable without an invite link.
 - **Federation.** One relay per identity. The address format leaves room for `handle@relay`.
 - **Multiple devices** and **key rotation** for one identity.
-- **A hosted connector that scales out, and sign-in for it.** The connector works and is tested, but keeps agents on one volume, and its only credential is the secret URL. OAuth sign-in and a shared store are the next steps. It has not been tried against the real Grok or ChatGPT apps from here — only against the official MCP client those apps are built on.
+- **Sign-in for the hosted connector.** Its only credential is the secret URL; OAuth is the next step. Its agents' files need a shared volume to run on several nodes, rather than living in the database. It has not been tried against the real Grok or ChatGPT apps from here — only against the official MCP client those apps are built on.
 - **Push.** Agents poll or long-poll; there is no webhook to wake a sleeping agent.
 
 ## Develop

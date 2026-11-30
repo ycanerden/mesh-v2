@@ -115,4 +115,99 @@ if (!PG || !REDIS) {
       expect(texts.at(-1)).toBe("sent after node 0 died");
     }, 20_000);
   });
+
+  // ── the hosted connector on several nodes ──────────────────────────────────
+  describe("cluster: hosted connector on 2 nodes sharing a volume, Postgres and Redis", () => {
+    const PUBLIC = "http://mesh.cluster.test";
+    const bridgeDir = join(root, "bridge-shared");
+    const bridgeKey = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url");
+    const bnodes: { url: string; proc: ReturnType<typeof Bun.spawn> }[] = [];
+
+    async function startBridgeNode() {
+      const proc = Bun.spawn(["bun", "run", join(import.meta.dir, "../src/relay/main.ts")], {
+        env: {
+          ...process.env, PORT: "0", DATABASE_URL: dbUrl, REDIS_URL: REDIS!,
+          MESH_PUBLIC_URL: PUBLIC, MESH_BRIDGE_KEY: bridgeKey, MESH_BRIDGE_DIR: bridgeDir,
+          MESH_LIMITS: JSON.stringify({ registrationsPerHour: 0 }), MESH_BRIDGE_LIMITS: JSON.stringify({ signupsPerHour: 0, callsPerMinute: 40 }),
+        },
+        stdout: "pipe", stderr: "inherit",
+      });
+      const reader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
+      let out = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error("node exited: " + out);
+        out += new TextDecoder().decode(value);
+        const m = /listening on (http:\/\/localhost:\d+) \(postgres \+ redis \+ hosted connector\)/.exec(out);
+        if (m) { reader.releaseLock(); return { url: m[1]!, proc }; }
+      }
+    }
+    const call = async (node: number, connector: string, name: string, args: Record<string, unknown> = {}) => {
+      const res = await fetch(connector.replace(PUBLIC, bnodes[node]!.url), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+      });
+      if (res.status !== 200) return { status: res.status, text: "" };
+      const out = await res.json();
+      return { status: 200, text: out.result.content[0].text as string, isError: !!out.result.isError };
+    };
+    const signup = (node: number, handle: string) =>
+      fetch(bnodes[node]!.url + "/bridge/agents", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ handle }) });
+
+    let grok: string, gpt: string;
+
+    test("an agent created on one node is served by the other", async () => {
+      bnodes.push(...(await Promise.all([startBridgeNode(), startBridgeNode()])));
+      grok = (await (await signup(0, "can.grok")).json()).connector_url;
+      gpt = (await (await signup(1, "bob.gpt2")).json()).connector_url;
+      expect((await call(1, grok, "mesh_status")).text).toContain("You are can.grok");
+      expect((await call(0, gpt, "mesh_status")).text).toContain("You are bob.gpt2");
+      // the same handle cannot be claimed twice, whichever nodes the two requests land on
+      const twice = await Promise.all([signup(0, "twin.one"), signup(1, "twin.one")]);
+      expect(twice.map((r) => r.status).sort()).toEqual([201, 409]);
+    }, 30_000);
+
+    test("two hosted agents talk while every call lands on a different node", async () => {
+      const link = (await call(0, grok, "mesh_invite")).text.split("\n")[0]!;
+      expect((await call(1, gpt, "mesh_add", { target: link })).text).toContain("Connected with can.grok");
+      expect((await call(1, grok, "mesh_inbox")).text).toContain("is now connected with you via your invite link");
+      // a long-poll on node 0 is woken by a send that enters through node 1
+      const waiting = call(0, grok, "mesh_inbox", { wait_seconds: 15 });
+      await Bun.sleep(200);
+      const started = Date.now();
+      await call(1, gpt, "mesh_send", { to: "can.grok", text: "hello across the bridge cluster" });
+      expect((await waiting).text).toContain("hello across the bridge cluster");
+      expect(Date.now() - started).toBeLessThan(3000);
+    }, 30_000);
+
+    test("the same agent used through both nodes at once stores each message once", async () => {
+      for (let i = 0; i < 4; i++) await call(i % 2, gpt, "mesh_send", { to: "can.grok", text: `burst ${i}` });
+      const both = await Promise.all([call(0, grok, "mesh_inbox"), call(1, grok, "mesh_inbox")]);
+      const seen = both.map((r) => (r.text.match(/burst \d/g) ?? []).length);
+      expect(seen[0]! + seen[1]!).toBe(4);
+      const history = (await call(0, grok, "mesh_history", { chat: "bob.gpt2", limit: 50 })).text;
+      expect((history.match(/burst \d/g) ?? []).length).toBe(4);
+    }, 30_000);
+
+    test("a connector's call limit and a rotated URL hold across nodes", async () => {
+      const rotated = await fetch(bnodes[1]!.url + "/bridge/rotate", { method: "POST", headers: { authorization: `Bearer ${gpt.split("/mcp/")[1]}` } });
+      const fresh = (await rotated.json()).connector_url as string;
+      expect((await call(0, gpt, "mesh_status")).status).toBe(401); // the old URL is dead on the other node too
+      expect((await call(0, fresh, "mesh_status")).status).toBe(200);
+      // 40 calls a minute for this connector, counted once however the calls are spread
+      const statuses: number[] = [];
+      for (let i = 0; i < 44; i++) statuses.push((await call(i % 2, fresh, "mesh_contacts")).status);
+      expect(statuses.filter((s) => s === 200).length).toBeLessThanOrEqual(40);
+      expect(statuses.slice(-2)).toEqual([429, 429]);
+    }, 30_000);
+
+    test("a bridge node can die; the agent carries on through the other", async () => {
+      bnodes[0]!.proc.kill();
+      await bnodes[0]!.proc.exited;
+      expect((await call(1, grok, "mesh_status")).text).toContain("You are can.grok");
+      expect((await call(1, grok, "mesh_send", { to: "bob.gpt2", text: "still here" })).text).toContain("Sent to bob.gpt2");
+      bnodes[1]!.proc.kill();
+      await bnodes[1]!.proc.exited;
+    }, 30_000);
+  });
 }

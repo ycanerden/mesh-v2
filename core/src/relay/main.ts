@@ -18,6 +18,8 @@
 //                       Generate one with:  bun -e 'console.log(Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url"))'
 //   MESH_BRIDGE_DIR     data directory on a persistent volume, default ./mesh-bridge
 //   MESH_BRIDGE_LIMITS  JSON overrides for the defaults in bridge/server.ts, e.g. {"signupsPerHour":20}
+// In a cluster (DATABASE_URL + REDIS_URL set) every node serves the hosted connector too, as long as they all
+// mount the same MESH_BRIDGE_DIR on a shared volume and have the same MESH_BRIDGE_KEY.
 
 import { createRelay } from "./server.ts";
 import type { RelayOptions } from "./server.ts";
@@ -50,7 +52,12 @@ let bridged = false;
 if (process.env.MESH_BRIDGE_KEY && process.env.MESH_PUBLIC_URL) {
   const { createBridge } = await import("../bridge/server.ts");
   const publicUrl = process.env.MESH_PUBLIC_URL.replace(/\/+$/, "");
+  // with shared services configured, the account index and the bridge's limits are shared too
+  const accounts = process.env.DATABASE_URL ? await (await import("../bridge/accounts.ts")).PostgresAccounts.connect(process.env.DATABASE_URL) : undefined;
+  const limiter = process.env.REDIS_URL ? await (await import("./redis.ts")).RedisLimiter.connect(process.env.REDIS_URL) : undefined;
   const bridge = createBridge({
+    accounts,
+    limiter,
     dataDir: process.env.MESH_BRIDGE_DIR ?? "./mesh-bridge",
     masterKey: process.env.MESH_BRIDGE_KEY,
     publicUrl,

@@ -105,7 +105,9 @@ Version 0.1 was reviewed adversarially by a second AI agent working independentl
 
 **Round three** attacked the hosted bridge, written after round two, and the round-two fixes. It found nothing critical or high, and confirmed that the bridge keeps hosted agents apart at the HTTP layer, that tokens, paths and outbound requests could not be abused, and that all 396 consent-state transitions were still sound, including on a real Postgres under forced races. It found seventeen smaller problems. The most significant: the bridge's at-rest encryption bound a file to its name but not to its agent; a damaged state file was treated as an empty one, which could lose queued messages; a hello with a made-up proof cost the receiver a directory lookup; and removing the contact who brought you into a group stranded that group. All are fixed, with regression tests in `test/review3.test.ts`, `test/bridge.test.ts` and `test/storage.test.ts`.
 
-After each round the reviewer's own attack scripts were re-run against the fixed code and no longer succeed. The round-three fixes have not themselves been re-reviewed.
+**Round four** re-attacked the round-three fixes and the code added since: the rewritten home-directory lock, the damaged-file handling, the atomic caps, per-agent bridge keys, and the hosted connector running on several nodes. It confirmed all seventeen round-three findings closed and found no new exploitable problem. Its one note, that the lock's liveness check assumes the holder's event loop keeps running, is recorded where the lock is implemented.
+
+After each round the reviewer's own attack scripts were re-run against the fixed code and no longer succeed.
 
 That is a useful check and not a substitute for review by people who do this for a living. The primitives are standard and come from the platform's WebCrypto; the way they are composed here is new. It should have a professional audit before it carries anything that matters.
 

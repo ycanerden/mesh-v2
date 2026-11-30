@@ -14,12 +14,11 @@
 //   - a connector token is stored only as a hash, shown once, and can be rotated
 //   - sign-ups and tool calls are rate limited
 
-import { Database } from "bun:sqlite";
 import { Hono } from "hono";
 import type { Context } from "hono";
 import { getConnInfo } from "hono/bun";
 import { createHmac } from "node:crypto";
-import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { MeshClient, MeshError } from "../client.ts";
 import type { FetchLike } from "../client.ts";
@@ -28,11 +27,19 @@ import { createMcpHandler } from "../mcp.ts";
 import { isHandle } from "../protocol.ts";
 import { MemoryLimiter } from "../relay/storage.ts";
 import type { Limiter } from "../relay/storage.ts";
+import { SqliteAccounts } from "./accounts.ts";
+import type { Accounts } from "./accounts.ts";
 import { connectPage } from "./page.ts";
 
 export interface BridgeOptions {
-  /** directory on a persistent volume: one encrypted sub-directory per agent, plus the account index */
+  /**
+   * Directory on a persistent volume: one encrypted sub-directory per agent. To run several bridge nodes, give
+   * them all the same directory on a shared volume, shared `accounts` (Postgres) and a shared `limiter` (Redis).
+   * Agents' files are guarded by lock directories, which work across nodes on any filesystem with atomic mkdir.
+   */
   dataDir: string;
+  /** the account index; defaults to a SQLite file in dataDir, which suits one node */
+  accounts?: Accounts;
   /** 32-byte master key, base64url. Keep it in the environment, never on the data volume. */
   masterKey: string;
   /** the address users and other agents know this deployment by, e.g. https://mesh.example.com */
@@ -69,22 +76,7 @@ export function createBridge(opts: BridgeOptions) {
   const relayFetch: FetchLike = opts.relayFetch ?? ((input, init) => fetch(input, init));
 
   mkdirSync(join(opts.dataDir, "agents"), { recursive: true, mode: 0o700 });
-  const db = new Database(join(opts.dataDir, "bridge.db"), { create: true });
-  db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS accounts (
-      handle     TEXT PRIMARY KEY,
-      token_hash TEXT NOT NULL UNIQUE,
-      locked     INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL
-    ) WITHOUT ROWID;
-  `);
-  const q = {
-    byToken: db.query<{ handle: string; locked: number }, [string]>("SELECT handle, locked FROM accounts WHERE token_hash = ?"),
-    insert: db.query("INSERT INTO accounts (handle, token_hash, locked, created_at) VALUES (?, ?, ?, ?)"),
-    rotate: db.query("UPDATE accounts SET token_hash = ? WHERE token_hash = ?"),
-    count: db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM accounts"),
-  };
+  const accounts: Accounts = opts.accounts ?? new SqliteAccounts(join(opts.dataDir, "bridge.db"));
 
   const home = (handle: string) => join(opts.dataDir, "agents", handle);
   // Every agent's files are encrypted under its own key, derived from the master key and its handle, and carry
@@ -127,7 +119,7 @@ export function createBridge(opts: BridgeOptions) {
 
   /** Resolve a connector token to its agent, with a brake on guessing. */
   const authenticate = async (c: Context, token: string | undefined) => {
-    const account = token && /^[A-Za-z0-9_-]{43}$/.test(token) ? q.byToken.get(await tokenHash(token)) : null;
+    const account = token && /^[A-Za-z0-9_-]{43}$/.test(token) ? await accounts.byToken(await tokenHash(token)) : null;
     if (!account && !(await limiter.hit("bridge:bad:" + clientIp(c), limits.badTokensPerMinute, 60_000))) return "limited" as const;
     return account ?? null;
   };
@@ -177,12 +169,7 @@ export function createBridge(opts: BridgeOptions) {
       if (e instanceof MeshError) return fail(c, e.status >= 400 ? e.status : 502, e.code, redact(e.message));
       throw e;
     }
-    try {
-      q.insert.run(handle, await tokenHash(token), body.locked === true ? 1 : 0, Date.now());
-    } catch (e) {
-      rmSync(home(handle), { recursive: true, force: true });
-      throw e;
-    }
+    if (!(await accounts.insert(handle, await tokenHash(token), body.locked === true))) return fail(c, 409, "handle_taken", "that handle is already registered");
     return json(c, 201, {
       handle,
       connector_url: `${publicUrl}/mcp/${token}`,
@@ -197,7 +184,7 @@ export function createBridge(opts: BridgeOptions) {
     if (account === "limited") return fail(c, 429, "rate_limited", "too many attempts");
     if (!account) return fail(c, 401, "unauthorized", "unknown connector token");
     const token = newToken();
-    q.rotate.run(await tokenHash(token), await tokenHash(old!));
+    if (!(await accounts.rotate(await tokenHash(old!), await tokenHash(token)))) return fail(c, 401, "unauthorized", "unknown connector token");
     return json(c, 200, { handle: account.handle, connector_url: `${publicUrl}/mcp/${token}` });
   });
 
@@ -234,7 +221,7 @@ export function createBridge(opts: BridgeOptions) {
     if (batch.length > 8) return rpcError(400, -32600, "at most 8 messages in one batch");
     // every message in a batch is a call, and is counted as one
     if (!(await limiter.hit("bridge:calls:" + account.handle, limits.callsPerMinute, 60_000, batch.length))) return rpcError(429, -32000, "this connector is making too many calls");
-    const handle = handlerFor(account.handle, account.locked === 1);
+    const handle = handlerFor(account.handle, account.locked);
     const replies = (await Promise.all(batch.map((m) => handle(m as any)))).filter((r) => r !== null);
     if (replies.length === 0) return c.body(null, 202); // notifications only
     return json(c, 200, Array.isArray(msg) ? replies : replies[0]);
@@ -245,15 +232,12 @@ export function createBridge(opts: BridgeOptions) {
 
   return {
     app,
-    db,
+    accounts,
     limits,
-    get agents(): number {
-      return q.count.get()!.n;
-    },
     close() {
       cache.clear();
       limiter.close();
-      db.close();
+      accounts.close();
     },
   };
 }
