@@ -3,11 +3,12 @@
 // A relay node is otherwise stateless: requests are authenticated by signature, not by session, so any node
 // can serve any request. To run more than one node, implement these two interfaces against shared services:
 //
-//   Storage  ->  Postgres / any KV store.  Every mailbox query is keyed by recipient, so the mailbox
+//   Storage  ->  Postgres (postgres.ts).   Every mailbox query is keyed by recipient, so the mailbox
 //                partitions cleanly by recipient handle.
-//   Bus      ->  Redis pub/sub / NATS.     Wakes a long-poll that is parked on another node.
+//   Bus      ->  Redis pub/sub (redis.ts). Wakes a long-poll that is parked on another node.
+//   Limiter  ->  Redis (redis.ts).         Rate limits and the replay window, shared by all nodes.
 //
-// The SQLite + in-memory implementations in this directory are the single-node versions.
+// sqlite.ts and the in-memory classes below are the single-node versions of the same three.
 
 import type { Card, Delivery, RosterEntry } from "../protocol.ts";
 
@@ -69,8 +70,11 @@ export interface Storage {
   /** Queue envelopes. Idempotent on (rcpt, sender, id). Returns the recipients whose mailbox was full. */
   enqueue(items: QueuedEnvelope[], maxMailbox: number): Promise<Set<string>>;
   inbox(rcpt: string, limit: number): Promise<Delivery[]>;
-  /** Delete everything up to and including `upto` for this recipient. */
-  ack(rcpt: string, upto: number): Promise<number>;
+  /**
+   * Delete exactly these delivered envelopes. Acknowledgement is by id, never "everything up to N": on a
+   * concurrent store an older sequence number can become visible after a newer one was already read.
+   */
+  ack(rcpt: string, seqs: number[]): Promise<number>;
 
   // groups
   createGroup(group: GroupRow): Promise<void>;
@@ -137,5 +141,52 @@ export class MemoryBus implements Bus {
 
   close() {
     for (const h of [...this.waiters.keys()]) this.publish(h);
+  }
+}
+
+/** Rate limits and single-use checks. Shared across nodes in a cluster, or the limits multiply by the node count. */
+export interface Limiter {
+  /** Count `cost` against `key` in the current window. false when that would exceed `max`. max <= 0 disables. */
+  hit(key: string, max: number, windowMs: number, cost?: number): Promise<boolean>;
+  /** true the first time `key` is seen within `ttlMs`, false after. Used to make signed writes single-use. */
+  once(key: string, ttlMs: number): Promise<boolean>;
+  close(): void;
+}
+
+export class MemoryLimiter implements Limiter {
+  private windows = new Map<string, { start: number; n: number }>();
+  private used = new Map<string, number>();
+  private timer: ReturnType<typeof setInterval>;
+
+  constructor() {
+    this.timer = setInterval(() => this.sweep(), 60_000);
+    this.timer.unref?.();
+  }
+
+  async hit(key: string, max: number, windowMs: number, cost = 1) {
+    if (max <= 0) return true;
+    const now = Date.now();
+    let w = this.windows.get(key);
+    if (!w || now - w.start >= windowMs) this.windows.set(key, (w = { start: now, n: 0 }));
+    if (w.n + cost > max) return false;
+    w.n += cost;
+    return true;
+  }
+
+  async once(key: string, ttlMs: number) {
+    const now = Date.now();
+    const exp = this.used.get(key);
+    if (exp !== undefined && exp > now) return false;
+    this.used.set(key, now + ttlMs);
+    return true;
+  }
+
+  sweep(now = Date.now()) {
+    for (const [k, w] of this.windows) if (now - w.start > 3_600_000) this.windows.delete(k);
+    for (const [k, exp] of this.used) if (exp < now) this.used.delete(k);
+  }
+
+  close() {
+    clearInterval(this.timer);
   }
 }

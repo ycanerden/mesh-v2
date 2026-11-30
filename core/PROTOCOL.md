@@ -93,7 +93,7 @@ Base path `/v1`. 🔒 marks authenticated endpoints.
 | GET 🔒 | `/v1/contacts` | → `{contacts: [{handle, card, state}], requests: [{handle, card, note, ts}], blocked: [handle]}` |
 | POST 🔒 | `/v1/send` | `{id, group?, envelopes: {handle: envelope}}` → `{delivered: [handle], rejected: {handle: reason}}` |
 | GET 🔒 | `/v1/inbox?wait=<s>` | → `{messages: [{seq, from, id, group, ts, env}], pending_requests}`. Long-polls up to 25 s when empty. |
-| POST 🔒 | `/v1/inbox/ack` | `{upto: seq}` → `{deleted}`. Acknowledged envelopes are deleted from the relay. |
+| POST 🔒 | `/v1/inbox/ack` | `{seqs: [seq, …]}` → `{deleted}`. Exactly these envelopes are deleted from the relay. Acknowledge only what has been stored locally. |
 | POST 🔒 | `/v1/groups` | `{id, nonce, name, members: [roster entry]}` → `{group, rejected}` |
 | GET 🔒 | `/v1/groups` | → `{groups: [{id, name, created_by, members}]}` |
 | GET 🔒 | `/v1/groups/:id` | → `{group}` (§6). Members only. |

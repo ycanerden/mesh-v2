@@ -386,10 +386,8 @@ export class MeshClient {
     const wait = Math.max(0, Math.floor(opts.wait ?? 0));
     const res = await this.api<{ messages: Delivery[]; pending_requests: number }>("GET", `/v1/inbox${wait ? `?wait=${wait}` : ""}`);
     const out: ReceiveResult = { messages: [], pending_requests: res.pending_requests, dropped: [] };
-    let maxSeq = 0;
     if (res.messages.length) this.loadSeen();
     for (const d of res.messages) {
-      maxSeq = Math.max(maxSeq, d.seq);
       try {
         const m = await this.openDelivery(d);
         if (m) {
@@ -400,7 +398,8 @@ export class MeshClient {
         out.dropped.push({ from: d.from, reason: (e as Error).message });
       }
     }
-    if (maxSeq) await this.api("POST", "/v1/inbox/ack", { upto: maxSeq });
+    // Acknowledge only after everything is on local disk; the relay deletes exactly these.
+    if (res.messages.length) await this.api("POST", "/v1/inbox/ack", { seqs: res.messages.map((d) => d.seq) });
     return out;
   }
 

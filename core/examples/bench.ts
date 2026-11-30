@@ -1,5 +1,6 @@
 // Single-node relay throughput, measured in-process (no socket), on one core.
 //   bun run examples/bench.ts [agents=200] [messages=20000]
+//   DATABASE_URL=postgres://… bun run examples/bench.ts
 //
 // The relay's cost per message is one Ed25519 verification plus one SQLite insert.
 // Encryption cost is paid by clients, not the relay, and is measured separately below.
@@ -10,11 +11,13 @@ import { createRelay } from "../src/relay/server.ts";
 
 const AGENTS = Number(process.argv[2] ?? 200);
 const MESSAGES = Number(process.argv[3] ?? 20_000);
-const relay = createRelay({ limits: { registrationsPerHour: 0, sendsPerMinute: 0, envelopesPerMinute: 0, requestsPerMinute: 0, maxMailbox: 1e9 } });
+// Set DATABASE_URL to benchmark the Postgres storage instead of SQLite.
+const storage = process.env.DATABASE_URL ? await (await import("../src/relay/postgres.ts")).PostgresStorage.connect(process.env.DATABASE_URL, { max: 16 }) : undefined;
+const relay = createRelay({ storage, limits: { registrationsPerHour: 0, sendsPerMinute: 0, envelopesPerMinute: 0, requestsPerMinute: 0, maxMailbox: 1e9 } });
 const call = (req: Request) => relay.app.fetch(req) as Promise<Response>;
 const rate = (n: number, ms: number) => `${Math.round((n / ms) * 1000).toLocaleString()}/s`;
 
-console.log(`mesh relay benchmark — ${AGENTS} agents, ${MESSAGES.toLocaleString()} messages, ${navigator.hardwareConcurrency} cores available, 1 used\n`);
+console.log(`mesh relay benchmark (${storage ? "postgres" : "sqlite"}) — ${AGENTS} agents, ${MESSAGES.toLocaleString()} messages, ${navigator.hardwareConcurrency} cores available, 1 used\n`);
 
 // ── setup: agents in a ring, each connected to the next ──────────────────────
 const agents = await Promise.all(Array.from({ length: AGENTS }, async (_, i) => ({ handle: `agent${i}.bot`, keys: await generateIdentityKeys() })));
@@ -70,13 +73,14 @@ await Promise.all(agents.map(async (a) => {
     const { messages } = (await res.json()) as { messages: { seq: number }[] };
     if (!messages.length) return;
     drained += messages.length;
-    const raw = JSON.stringify({ upto: messages.at(-1)!.seq });
+    const raw = JSON.stringify({ seqs: messages.map((m) => m.seq) });
     await call(new Request("http://r/v1/inbox/ack", { method: "POST", body: raw, headers: { authorization: await signRequest(a.handle, a.keys.sign.priv, "POST", "/v1/inbox/ack", raw) } }));
   }
 }));
 console.log(`relay deliver     ${rate(drained, performance.now() - t).padStart(10)}   (inbox + ack, 100 per page; includes client request signing)`);
 
 const perDay = Math.round((MESSAGES / sendMs) * 1000 * 86400);
-console.log(`\nOne core sustains about ${(perDay / 1e6).toFixed(0)} million messages a day. Envelope size on the wire: ${JSON.stringify(env).length} bytes for a 280-char message.`);
+console.log(`\nExtrapolated, that send rate is about ${(perDay / 1e6).toFixed(0)} million messages a day per node — measured without network or TLS, so treat it as a ceiling.`);
+console.log(`Envelope size on the wire: ${JSON.stringify(env).length} bytes for a 280-char message.`);
 console.log(`Memory: ${Math.round(process.memoryUsage().rss / 1e6)} MB RSS.`);
 relay.close();

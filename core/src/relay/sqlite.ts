@@ -109,7 +109,7 @@ export class SqliteStorage implements Storage {
       inbox: db.query<{ seq: number; sender: string; msg_id: string; grp: string | null; env: string; ts: number }, [string, number]>(
         "SELECT seq, sender, msg_id, grp, env, ts FROM mailbox WHERE rcpt = ? ORDER BY seq LIMIT ?",
       ),
-      ack: db.query("DELETE FROM mailbox WHERE rcpt = ? AND seq <= ?"),
+      ack: db.query("DELETE FROM mailbox WHERE rcpt = ? AND seq = ?"),
       group: db.query<GroupRow, [string]>("SELECT id, name, nonce, created_by, creator_sign_pub, created_at FROM groups WHERE id = ?"),
       roster: db.query<RosterEntry, [string]>("SELECT handle, sign_pub, added_by, ts, sig FROM group_log WHERE grp = ? ORDER BY seq"),
       logEntry: db.query("INSERT INTO group_log (grp, handle, sign_pub, added_by, ts, sig) VALUES (?, ?, ?, ?, ?, ?)"),
@@ -218,8 +218,12 @@ export class SqliteStorage implements Storage {
     }));
   }
 
-  async ack(rcpt: string, upto: number) {
-    return this.q.ack.run(rcpt, upto).changes;
+  async ack(rcpt: string, seqs: number[]) {
+    return this.db.transaction(() => {
+      let n = 0;
+      for (const seq of seqs) n += this.q.ack.run(rcpt, seq).changes;
+      return n;
+    })();
   }
 
   async createGroup(g: GroupRow) {

@@ -1,0 +1,290 @@
+// Shared Storage on Postgres, using Bun's built-in client. This is what lets several relay nodes act as one.
+//
+// Every hot query is keyed by recipient or by (owner, peer), so the tables partition by handle when one
+// database is no longer enough. Nothing here needs cross-recipient transactions.
+
+import { SQL } from "bun";
+import type { Card, Delivery, RosterEntry } from "../protocol.ts";
+import type { AllowRow, AllowState, GroupRow, QueuedEnvelope, Storage } from "./storage.ts";
+
+const SCHEMA = `
+  CREATE TABLE IF NOT EXISTS agents (
+    handle     TEXT PRIMARY KEY,
+    sign_pub   TEXT NOT NULL,
+    box_pub    TEXT NOT NULL,
+    profile    TEXT NOT NULL,
+    card_ts    BIGINT NOT NULL,
+    card_sig   TEXT NOT NULL,
+    created_at BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS allow (
+    owner      TEXT NOT NULL,
+    peer       TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    note       TEXT,
+    created_at BIGINT NOT NULL,
+    PRIMARY KEY (owner, peer)
+  );
+  CREATE INDEX IF NOT EXISTS allow_peer ON allow (peer, state);
+  CREATE TABLE IF NOT EXISTS invites (
+    token_id   TEXT PRIMARY KEY,
+    handle     TEXT NOT NULL,
+    max_uses   INTEGER NOT NULL,
+    uses       INTEGER NOT NULL DEFAULT 0,
+    expires_at BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS mailbox (
+    seq    BIGSERIAL PRIMARY KEY,
+    rcpt   TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    msg_id TEXT NOT NULL,
+    grp    TEXT,
+    env    TEXT NOT NULL,
+    ts     BIGINT NOT NULL,
+    UNIQUE (rcpt, sender, msg_id)
+  );
+  CREATE INDEX IF NOT EXISTS mailbox_rcpt ON mailbox (rcpt, seq);
+  CREATE INDEX IF NOT EXISTS mailbox_ts ON mailbox (ts);
+  CREATE TABLE IF NOT EXISTS groups (
+    id               TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    nonce            TEXT NOT NULL,
+    created_by       TEXT NOT NULL,
+    creator_sign_pub TEXT NOT NULL,
+    created_at       BIGINT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS group_members (
+    grp       TEXT NOT NULL,
+    handle    TEXT NOT NULL,
+    joined_at BIGINT NOT NULL,
+    PRIMARY KEY (grp, handle)
+  );
+  CREATE INDEX IF NOT EXISTS group_members_handle ON group_members (handle);
+  CREATE TABLE IF NOT EXISTS group_log (
+    seq      BIGSERIAL PRIMARY KEY,
+    grp      TEXT NOT NULL,
+    handle   TEXT NOT NULL,
+    sign_pub TEXT NOT NULL,
+    added_by TEXT NOT NULL,
+    ts       BIGINT NOT NULL,
+    sig      TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS group_log_grp ON group_log (grp, seq);
+`;
+
+type Row = Record<string, any>;
+
+const toCard = (r: Row): Card => ({
+  handle: r.handle,
+  sign_pub: r.sign_pub,
+  box_pub: r.box_pub,
+  profile: JSON.parse(r.profile),
+  ts: Number(r.card_ts),
+  sig: r.card_sig,
+});
+const toGroup = (r: Row): GroupRow => ({
+  id: r.id,
+  name: r.name,
+  nonce: r.nonce,
+  created_by: r.created_by,
+  creator_sign_pub: r.creator_sign_pub,
+  created_at: Number(r.created_at),
+});
+
+export class PostgresStorage implements Storage {
+  readonly sql: SQL;
+
+  private constructor(sql: SQL) {
+    this.sql = sql;
+  }
+
+  /** Connect and make sure the schema exists. Safe to call from every node at start-up. */
+  static async connect(url: string, opts: { max?: number } = {}): Promise<PostgresStorage> {
+    const sql = new SQL({ url, max: opts.max ?? 10 });
+    // several nodes may start at once; serialise schema creation
+    await sql.begin(async (tx) => {
+      await tx`SELECT pg_advisory_xact_lock(7701)`;
+      await tx.unsafe(SCHEMA);
+    });
+    return new PostgresStorage(sql);
+  }
+
+  async getAgent(handle: string) {
+    const [r] = await this.sql`SELECT * FROM agents WHERE handle = ${handle}`;
+    return r ? toCard(r) : null;
+  }
+
+  async getAgents(handles: string[]) {
+    if (!handles.length) return [];
+    const rows: Row[] = await this.sql`SELECT * FROM agents WHERE handle = ANY(${handles})`;
+    const by = new Map(rows.map((r) => [r.handle as string, toCard(r)]));
+    return handles.map((h) => by.get(h)).filter((c): c is Card => !!c); // keep the caller's order
+  }
+
+  async putAgent(card: Card) {
+    await this.sql`
+      INSERT INTO agents (handle, sign_pub, box_pub, profile, card_ts, card_sig, created_at)
+      VALUES (${card.handle}, ${card.sign_pub}, ${card.box_pub}, ${JSON.stringify(card.profile)}, ${card.ts}, ${card.sig}, ${Date.now()})
+      ON CONFLICT (handle) DO UPDATE SET profile = excluded.profile, card_ts = excluded.card_ts, card_sig = excluded.card_sig
+      WHERE agents.sign_pub = excluded.sign_pub`;
+  }
+
+  async getAllow(owner: string, peer: string) {
+    const [r] = await this.sql`SELECT state FROM allow WHERE owner = ${owner} AND peer = ${peer}`;
+    return (r?.state as AllowState | undefined) ?? null;
+  }
+
+  async getAllowMany(owners: string[], peer: string) {
+    const out = new Map<string, AllowState>();
+    if (!owners.length) return out;
+    const rows: Row[] = await this.sql`SELECT owner, state FROM allow WHERE peer = ${peer} AND owner = ANY(${owners})`;
+    for (const r of rows) out.set(r.owner, r.state);
+    return out;
+  }
+
+  async setAllow(owner: string, peer: string, state: AllowState, note: string | null = null) {
+    await this.sql`
+      INSERT INTO allow (owner, peer, state, note, created_at) VALUES (${owner}, ${peer}, ${state}, ${note}, ${Date.now()})
+      ON CONFLICT (owner, peer) DO UPDATE SET state = excluded.state, note = excluded.note`;
+  }
+
+  async deleteAllow(owner: string, peer: string) {
+    await this.sql`DELETE FROM allow WHERE owner = ${owner} AND peer = ${peer}`;
+  }
+
+  async listAllow(owner: string): Promise<AllowRow[]> {
+    const rows: Row[] = await this.sql`SELECT peer, state, note, created_at FROM allow WHERE owner = ${owner} ORDER BY created_at, peer`;
+    return rows.map((r) => ({ peer: r.peer, state: r.state, note: r.note, created_at: Number(r.created_at) }));
+  }
+
+  async countRequestsFor(owner: string) {
+    const [r] = await this.sql`SELECT COUNT(*) AS n FROM allow WHERE owner = ${owner} AND state = 'pending'`;
+    return Number(r.n);
+  }
+
+  async countRequestsBy(peer: string) {
+    const [r] = await this.sql`SELECT COUNT(*) AS n FROM allow WHERE peer = ${peer} AND state = 'pending'`;
+    return Number(r.n);
+  }
+
+  async putInvite(tokenId: string, handle: string, maxUses: number, expiresAt: number) {
+    await this.sql`
+      INSERT INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (${tokenId}, ${handle}, ${maxUses}, 0, ${expiresAt})
+      ON CONFLICT (token_id) DO UPDATE SET handle = excluded.handle, max_uses = excluded.max_uses, uses = 0, expires_at = excluded.expires_at`;
+  }
+
+  async redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number) {
+    return this.sql.begin(async (tx) => {
+      const [blocked] = await tx`SELECT 1 FROM allow WHERE owner = ${inviter} AND peer = ${redeemer} AND state = 'blocked'`;
+      if (blocked) return false;
+      // one conditional update, so two nodes cannot both spend the last use
+      const used = await tx`
+        UPDATE invites SET uses = uses + 1
+        WHERE token_id = ${tokenId} AND handle = ${inviter} AND expires_at >= ${now} AND uses < max_uses
+        RETURNING token_id`;
+      if (!used.length) return false;
+      for (const [o, p] of [[inviter, redeemer], [redeemer, inviter]] as const) {
+        await tx`
+          INSERT INTO allow (owner, peer, state, note, created_at) VALUES (${o}, ${p}, 'accepted', NULL, ${now})
+          ON CONFLICT (owner, peer) DO UPDATE SET state = 'accepted', note = NULL`;
+      }
+      return true;
+    });
+  }
+
+  async enqueue(items: QueuedEnvelope[], maxMailbox: number) {
+    const full = new Set<string>();
+    if (!items.length) return full;
+    const rcpts = [...new Set(items.map((m) => m.rcpt))];
+    const sizes: Row[] = await this.sql`SELECT rcpt, COUNT(*) AS n FROM mailbox WHERE rcpt = ANY(${rcpts}) GROUP BY rcpt`;
+    for (const r of sizes) if (Number(r.n) >= maxMailbox) full.add(r.rcpt);
+    const rows = items
+      .filter((m) => !full.has(m.rcpt))
+      .map((m) => ({ rcpt: m.rcpt, sender: m.sender, msg_id: m.id, grp: m.group, env: m.env, ts: m.ts }));
+    if (rows.length) await this.sql`INSERT INTO mailbox ${this.sql(rows)} ON CONFLICT (rcpt, sender, msg_id) DO NOTHING`;
+    return full;
+  }
+
+  async inbox(rcpt: string, limit: number): Promise<Delivery[]> {
+    const rows: Row[] = await this.sql`SELECT seq, sender, msg_id, grp, env, ts FROM mailbox WHERE rcpt = ${rcpt} ORDER BY seq LIMIT ${limit}`;
+    return rows.map((r) => ({ seq: Number(r.seq), from: r.sender, id: r.msg_id, group: r.grp, ts: Number(r.ts), env: JSON.parse(r.env) }));
+  }
+
+  async ack(rcpt: string, seqs: number[]) {
+    if (!seqs.length) return 0;
+    const res = await this.sql`DELETE FROM mailbox WHERE rcpt = ${rcpt} AND seq = ANY(${this.sql.array(seqs, "BIGINT")})`;
+    return res.count;
+  }
+
+  async createGroup(g: GroupRow) {
+    await this.sql`
+      INSERT INTO groups (id, name, nonce, created_by, creator_sign_pub, created_at)
+      VALUES (${g.id}, ${g.name}, ${g.nonce}, ${g.created_by}, ${g.creator_sign_pub}, ${g.created_at})`;
+  }
+
+  async getGroup(id: string) {
+    const [r] = await this.sql`SELECT * FROM groups WHERE id = ${id}`;
+    return r ? toGroup(r) : null;
+  }
+
+  async groupMembers(id: string) {
+    const rows: Row[] = await this.sql`SELECT handle FROM group_members WHERE grp = ${id} ORDER BY joined_at, handle`;
+    return rows.map((r) => r.handle as string);
+  }
+
+  async isMember(id: string, handle: string) {
+    const rows = await this.sql`SELECT 1 FROM group_members WHERE grp = ${id} AND handle = ${handle}`;
+    return rows.length > 0;
+  }
+
+  async addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number) {
+    return this.sql.begin(async (tx) => {
+      const locked = await tx`SELECT id FROM groups WHERE id = ${id} FOR UPDATE`; // serialises admissions per group
+      if (!locked.length) return false;
+      const [{ n, present }] = await tx`
+        SELECT COUNT(*) AS n, COALESCE(BOOL_OR(handle = ${handle}), false) AS present FROM group_members WHERE grp = ${id}`;
+      if (present) return true;
+      if (Number(n) >= maxSize) return false;
+      await tx`INSERT INTO group_members (grp, handle, joined_at) VALUES (${id}, ${handle}, ${Date.now()})`;
+      if (entry) {
+        await tx`
+          INSERT INTO group_log (grp, handle, sign_pub, added_by, ts, sig)
+          VALUES (${id}, ${entry.handle}, ${entry.sign_pub}, ${entry.added_by}, ${entry.ts}, ${entry.sig})`;
+      }
+      return true;
+    });
+  }
+
+  async roster(id: string): Promise<RosterEntry[]> {
+    const rows: Row[] = await this.sql`SELECT handle, sign_pub, added_by, ts, sig FROM group_log WHERE grp = ${id} ORDER BY seq`;
+    return rows.map((r) => ({ handle: r.handle, sign_pub: r.sign_pub, added_by: r.added_by, ts: Number(r.ts), sig: r.sig }));
+  }
+
+  async removeMember(id: string, handle: string) {
+    await this.sql.begin(async (tx) => {
+      await tx`SELECT id FROM groups WHERE id = ${id} FOR UPDATE`;
+      await tx`DELETE FROM group_members WHERE grp = ${id} AND handle = ${handle}`;
+      const [{ n }] = await tx`SELECT COUNT(*) AS n FROM group_members WHERE grp = ${id}`;
+      if (Number(n) === 0) {
+        await tx`DELETE FROM group_log WHERE grp = ${id}`;
+        await tx`DELETE FROM groups WHERE id = ${id}`;
+      }
+    });
+  }
+
+  async groupsOf(handle: string) {
+    const rows: Row[] = await this.sql`
+      SELECT g.*, (SELECT COUNT(*) FROM group_members m2 WHERE m2.grp = g.id) AS members
+      FROM groups g JOIN group_members m ON m.grp = g.id WHERE m.handle = ${handle} ORDER BY g.created_at, g.id`;
+    return rows.map((r) => ({ ...toGroup(r), members: Number(r.members) }));
+  }
+
+  async sweep(now: number, mailboxTtlMs: number) {
+    await this.sql`DELETE FROM mailbox WHERE ts < ${now - mailboxTtlMs}`;
+    await this.sql`DELETE FROM invites WHERE expires_at < ${now}`;
+  }
+
+  close() {
+    void this.sql.close();
+  }
+}

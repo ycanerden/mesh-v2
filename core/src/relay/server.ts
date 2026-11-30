@@ -27,8 +27,8 @@ import {
 } from "../protocol.ts";
 import type { Card, GroupInfo, RosterEntry, Sealed } from "../protocol.ts";
 import { canonical } from "../crypto.ts";
-import { MemoryBus } from "./storage.ts";
-import type { Bus, QueuedEnvelope, Storage } from "./storage.ts";
+import { MemoryBus, MemoryLimiter } from "./storage.ts";
+import type { Bus, Limiter, QueuedEnvelope, Storage } from "./storage.ts";
 import { SqliteStorage } from "./sqlite.ts";
 
 export interface RelayLimits {
@@ -74,6 +74,7 @@ export interface RelayOptions {
   dbPath?: string;
   storage?: Storage;
   bus?: Bus;
+  limiter?: Limiter;
   name?: string;
   limits?: Partial<RelayLimits>;
   /** Set when running behind a reverse proxy or load balancer that sets X-Forwarded-For. */
@@ -100,31 +101,13 @@ export function createRelay(opts: RelayOptions = {}) {
   const limits: RelayLimits = { ...DEFAULT_LIMITS, ...opts.limits };
   const store: Storage = opts.storage ?? new SqliteStorage(opts.dbPath ?? ":memory:");
   const bus: Bus = opts.bus ?? new MemoryBus();
+  const limiter: Limiter = opts.limiter ?? new MemoryLimiter();
   const stats = { started_at: Date.now(), requests: 0, envelopes_queued: 0, envelopes_delivered: 0, rejected: 0 };
 
-  // ── rate limiting (per node, fixed window) ─────────────────────────────────
+  const hit = (key: string, max: number, windowMs: number, cost = 1) => limiter.hit(key, max, windowMs, cost);
 
-  const windows = new Map<string, { start: number; n: number }>();
-  const hit = (key: string, max: number, windowMs: number, cost = 1): boolean => {
-    if (max <= 0) return true;
-    const now = Date.now();
-    let w = windows.get(key);
-    if (!w || now - w.start >= windowMs) windows.set(key, (w = { start: now, n: 0 }));
-    if (w.n + cost > max) return false;
-    w.n += cost;
-    return true;
-  };
-
-  // A signed write is accepted once. Without this, a captured request could be replayed inside the clock-skew window.
-  const usedSignatures = new Map<string, number>();
-
-  const sweep = async () => {
-    const now = Date.now();
-    for (const [k, w] of windows) if (now - w.start > 3_600_000) windows.delete(k);
-    for (const [k, exp] of usedSignatures) if (exp < now) usedSignatures.delete(k);
-    await store.sweep(now, limits.mailboxTtlDays * 86_400_000);
-  };
-  const sweeper = setInterval(() => void sweep().catch((e) => console.error("[mesh-relay] sweep", e)), 60_000);
+  const sweep = () => store.sweep(Date.now(), limits.mailboxTtlDays * 86_400_000);
+  const sweeper = setInterval(() => void sweep().catch((e) => console.error("[mesh-relay] sweep", e)), 10 * 60_000);
   sweeper.unref?.();
 
   // ── request plumbing ───────────────────────────────────────────────────────
@@ -182,11 +165,11 @@ export function createRelay(opts: RelayOptions = {}) {
     if (!agent || !(await verifyRequest(agent.sign_pub, parsed, c.req.method, url.pathname + url.search, raw))) {
       throw bad("unauthorized", "bad signature, unknown agent, or clock skew over 5 minutes", 401);
     }
-    if (c.req.method !== "GET") {
-      if (usedSignatures.has(parsed.sig)) throw bad("replayed", "this signed request was already used", 401);
-      usedSignatures.set(parsed.sig, parsed.ts + MAX_CLOCK_SKEW_MS + 1000);
+    // A signed write is accepted once. Without this, a captured request could be replayed inside the clock-skew window.
+    if (c.req.method !== "GET" && !(await limiter.once("sig:" + parsed.sig, 2 * MAX_CLOCK_SKEW_MS))) {
+      throw bad("replayed", "this signed request was already used", 401);
     }
-    if (!hit("req:" + parsed.handle, limits.requestsPerMinute, 60_000)) throw bad("rate_limited", "too many requests", 429);
+    if (!(await hit("req:" + parsed.handle, limits.requestsPerMinute, 60_000))) throw bad("rate_limited", "too many requests", 429);
     c.set("handle", parsed.handle);
     c.set("body", body);
     await next();
@@ -223,7 +206,7 @@ export function createRelay(opts: RelayOptions = {}) {
     if (existing && existing.sign_pub !== card.sign_pub) throw bad("handle_taken", "that handle is already registered", 409);
     if (existing && existing.box_pub !== card.box_pub) throw bad("key_change", "key rotation is not supported in v0", 409);
     if (existing && card.ts <= existing.ts) return c.json({ ok: true, handle: card.handle, created: false });
-    if (!existing && !hit("reg:" + clientIp(c), limits.registrationsPerHour, 3_600_000)) {
+    if (!existing && !(await hit("reg:" + clientIp(c), limits.registrationsPerHour, 3_600_000))) {
       throw bad("rate_limited", "too many registrations from this address", 429);
     }
     // the card is stored exactly as signed, so anyone can re-verify it later
@@ -234,7 +217,7 @@ export function createRelay(opts: RelayOptions = {}) {
 
   // Exact-handle lookup only. There is deliberately no search and no listing: you cannot crawl the directory.
   app.get("/v1/agents/:handle", async (c) => {
-    if (!hit("lookup:" + clientIp(c), limits.lookupsPerMinute, 60_000)) throw bad("rate_limited", "too many lookups", 429);
+    if (!(await hit("lookup:" + clientIp(c), limits.lookupsPerMinute, 60_000))) throw bad("rate_limited", "too many lookups", 429);
     return c.json({ card: await mustExist(wantHandle(c.req.param("handle"))) });
   });
 
@@ -358,7 +341,7 @@ export function createRelay(opts: RelayOptions = {}) {
       members = new Set(await store.groupMembers(grp));
       if (!members.has(me)) throw bad("not_a_member", "you are not a member of that group", 403);
     }
-    if (!hit("send:" + me, limits.sendsPerMinute, 60_000) || !hit("env:" + me, limits.envelopesPerMinute, 60_000, entries.length)) {
+    if (!(await hit("send:" + me, limits.sendsPerMinute, 60_000)) || !(await hit("env:" + me, limits.envelopesPerMinute, 60_000, entries.length))) {
       throw bad("rate_limited", `send limit is ${limits.sendsPerMinute} messages per minute`, 429);
     }
 
@@ -400,9 +383,9 @@ export function createRelay(opts: RelayOptions = {}) {
 
   // Acknowledged envelopes are deleted: the relay holds ciphertext only until it has been delivered.
   app.post("/v1/inbox/ack", auth, async (c) => {
-    const upto = Number(c.var.body.upto);
-    if (!Number.isSafeInteger(upto)) throw bad("bad_seq", "upto must be an integer");
-    const deleted = await store.ack(c.var.handle, upto);
+    const seqs = c.var.body.seqs;
+    if (!Array.isArray(seqs) || seqs.length > 1000 || !seqs.every((n) => Number.isSafeInteger(n))) throw bad("bad_seq", "seqs must be a list of up to 1000 integers");
+    const deleted = await store.ack(c.var.handle, seqs as number[]);
     stats.envelopes_delivered += deleted;
     return c.json({ ok: true, deleted });
   });
@@ -489,6 +472,7 @@ export function createRelay(opts: RelayOptions = {}) {
     sweep,
     close() {
       clearInterval(sweeper);
+      limiter.close();
       bus.close();
       store.close();
     },
