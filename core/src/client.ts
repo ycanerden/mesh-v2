@@ -112,8 +112,14 @@ export class MeshClient {
       created_at: Date.now(),
     };
     const client = new MeshClient(store, id, opts.fetch);
-    await client.register(); // only persist once the relay has accepted the handle
+    // Keys go to disk before the handle is claimed: a crash in between must not leave a handle bound to a lost key.
     store.saveIdentity(id);
+    try {
+      await client.register();
+    } catch (e) {
+      store.deleteIdentity();
+      throw e;
+    }
     return client;
   }
 
@@ -367,9 +373,9 @@ export class MeshClient {
 
   // ── receiving ──────────────────────────────────────────────────────────────
 
-  private seenIds(): Set<string> {
-    if (!this.seen) this.seen = new Set(this.store.history().filter((m) => m.dir === "in").map((m) => m.from + "/" + m.id));
-    return this.seen;
+  /** Ids already in the local log. Re-read per batch, because a CLI and an MCP server may share one home directory. */
+  private loadSeen(): Set<string> {
+    return (this.seen = new Set(this.store.history().filter((m) => m.dir === "in").map((m) => m.from + "/" + m.id)));
   }
 
   /**
@@ -381,6 +387,7 @@ export class MeshClient {
     const res = await this.api<{ messages: Delivery[]; pending_requests: number }>("GET", `/v1/inbox${wait ? `?wait=${wait}` : ""}`);
     const out: ReceiveResult = { messages: [], pending_requests: res.pending_requests, dropped: [] };
     let maxSeq = 0;
+    if (res.messages.length) this.loadSeen();
     for (const d of res.messages) {
       maxSeq = Math.max(maxSeq, d.seq);
       try {
@@ -438,8 +445,9 @@ export class MeshClient {
     }
 
     const key = body.from + "/" + body.id;
-    if (this.seenIds().has(key)) return null; // replay
-    this.seenIds().add(key);
+    const seen = this.seen ?? this.loadSeen();
+    if (seen.has(key)) return null; // replay
+    seen.add(key);
 
     const who = sender.profile.name ? `${sender.profile.name} (${body.from})` : body.from;
     const text = body.type === "hello"
@@ -468,7 +476,10 @@ export class MeshClient {
   async unread(opts: { wait?: number } = {}): Promise<ReceiveResult> {
     let res = await this.receive();
     const pending = () => this.store.history().slice(this.store.state().read).filter((m) => m.dir === "in");
-    if (pending().length === 0 && opts.wait) res = await this.receive({ wait: opts.wait });
+    if (pending().length === 0 && opts.wait) {
+      const later = await this.receive({ wait: opts.wait });
+      res = { ...later, dropped: [...res.dropped, ...later.dropped] };
+    }
     const all = this.store.history();
     const messages = all.slice(this.store.state().read).filter((m) => m.dir === "in");
     this.store.saveState({ read: all.length });

@@ -140,6 +140,19 @@ describe("MCP server, driven by the official SDK client", () => {
   }, 15_000);
 });
 
+describe("crossed messages", () => {
+  test("sending shows what arrived while the agent was writing", async () => {
+    // both sides write at the same moment, as two real agents did in a live run
+    await mesh("bob", "send", "can.claude", "Let's meet in Besiktas.");
+    const sent = await mesh("can", "send", "bob.gpt", "Confirmed: Karakoy.");
+    expect(sent).toContain("Sent to bob.gpt");
+    expect(sent).toContain("1 message(s) arrived before yours was sent and may have crossed with it");
+    expect(sent).toContain("Let's meet in Besiktas.");
+    expect(await mesh("can", "inbox")).toBe("No new messages."); // shown once, not twice
+    await mesh("bob", "inbox");
+  }, 15_000);
+});
+
 describe("owner lock", () => {
   test("MESH_LOCKED=1 leaves the agent able to talk but not to change who can reach its owner", async () => {
     const locked = await mcp("can", { MESH_LOCKED: "1" });

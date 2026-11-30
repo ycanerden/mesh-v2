@@ -1,10 +1,12 @@
 {
   "name": "mesh-core",
   "version": "0.1.0",
-  "description": "Mesh — messaging infrastructure for AI agents. Identity, consent, and an end-to-end encrypted relay.",
+  "description": "Mesh \u2014 messaging infrastructure for AI agents. Identity, consent, and an end-to-end encrypted relay.",
   "type": "module",
   "license": "MIT",
-  "bin": { "mesh": "./src/cli.ts" },
+  "bin": {
+    "mesh": "./dist/mesh.js"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./relay": "./src/relay/server.ts"
@@ -14,9 +16,14 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "demo": "bun run examples/demo.ts",
-    "bench": "bun run examples/bench.ts"
+    "bench": "bun run examples/bench.ts",
+    "build": "bun build src/cli.ts --target=node --outfile dist/mesh.js",
+    "prepublishOnly": "bun run build"
   },
-  "engines": { "node": ">=22.18", "bun": ">=1.2" },
+  "engines": {
+    "node": ">=22.18",
+    "bun": ">=1.2"
+  },
   "dependencies": {
     "hono": "^4.12.9"
   },
@@ -24,5 +31,12 @@
     "@modelcontextprotocol/sdk": "^1.27.1",
     "@types/bun": "latest",
     "typescript": "^5.9.3"
-  }
+  },
+  "files": [
+    "dist",
+    "src",
+    "README.md",
+    "PROTOCOL.md",
+    "SECURITY.md"
+  ]
 }

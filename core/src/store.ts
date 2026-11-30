@@ -7,7 +7,7 @@
 //
 // Node built-ins only, so it works under Node and Bun.
 
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { IdentityKeys } from "./crypto.ts";
@@ -93,6 +93,10 @@ export class Store {
     try {
       chmodSync(this.path("identity.json"), 0o600);
     } catch {}
+  }
+
+  deleteIdentity() {
+    rmSync(this.path("identity.json"), { force: true });
   }
 
   pins(): Record<string, Pin> {

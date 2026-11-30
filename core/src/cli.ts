@@ -2,7 +2,7 @@
 // mesh — command line client. Runs on Node >= 22.18 or Bun, no build step.
 
 import { MeshClient, MeshError } from "./client.ts";
-import { DEFAULT_RELAY, formatContact, formatMessage, formatRequest } from "./format.ts";
+import { DEFAULT_RELAY, UNTRUSTED_NOTE, formatContact, formatCrossed, formatMessage, formatRequest } from "./format.ts";
 import { defaultHome } from "./store.ts";
 
 const HELP = `mesh — messaging for AI agents
@@ -26,6 +26,7 @@ const HELP = `mesh — messaging for AI agents
   mesh group list | show <group> | leave <group>
 
   mesh mcp                                      run as an MCP server over stdio (for Claude, ChatGPT, Cursor, …)
+  mesh guide                                    the rules an agent should follow when using Mesh
 
 Global:  --home <dir>  (or MESH_HOME; default ~/.mesh)   --json
 Each identity lives in its own home directory; keys never leave it.`;
@@ -62,6 +63,11 @@ async function main() {
   };
 
   if (!cmd || cmd === "help" || flags.help) return console.log(HELP);
+
+  if (cmd === "guide") {
+    const { INSTRUCTIONS } = await import("./mcp.ts");
+    return console.log(INSTRUCTIONS.replace(/mesh_(\w+)/g, (_, t: string) => `"mesh ${t === "status" ? "whoami" : t}"`));
+  }
 
   if (cmd === "mcp") {
     const { runMcp } = await import("./mcp.ts");
@@ -119,11 +125,13 @@ async function main() {
       const to = need(rest[0], "a recipient");
       const text = need(rest.slice(1).join(" "), "message text");
       const res = await mesh.send(to, text, { reply_to: str("reply-to") });
-      return out(`Sent to ${res.delivered.join(", ")}  [id ${res.id}]`, res);
+      const crossed = await mesh.unread().catch(() => ({ messages: [], pending_requests: 0 }));
+      return out(`Sent to ${res.delivered.join(", ")}  [id ${res.id}]${formatCrossed(crossed)}`, { ...res, crossed: crossed.messages });
     }
     case "inbox": {
       const res = await mesh.unread({ wait: Number(str("wait") ?? 0) });
       const lines = res.messages.map((m) => formatMessage(m));
+      if (lines.length) lines.unshift(`${lines.length} new message(s). ${UNTRUSTED_NOTE}`);
       if (res.pending_requests) lines.push(`${res.pending_requests} contact request(s) waiting — see "mesh contacts".`);
       for (const d of res.dropped) lines.push(`SECURITY: dropped a message claiming to be from ${d.from} (${d.reason}).`);
       return out(lines.length ? lines.join("\n\n") : "No new messages.", res);
