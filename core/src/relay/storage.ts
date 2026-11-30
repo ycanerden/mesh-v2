@@ -1,0 +1,141 @@
+// The relay's only stateful dependencies, as interfaces.
+//
+// A relay node is otherwise stateless: requests are authenticated by signature, not by session, so any node
+// can serve any request. To run more than one node, implement these two interfaces against shared services:
+//
+//   Storage  ->  Postgres / any KV store.  Every mailbox query is keyed by recipient, so the mailbox
+//                partitions cleanly by recipient handle.
+//   Bus      ->  Redis pub/sub / NATS.     Wakes a long-poll that is parked on another node.
+//
+// The SQLite + in-memory implementations in this directory are the single-node versions.
+
+import type { Card, Delivery, RosterEntry } from "../protocol.ts";
+
+/** allow(owner, peer): does OWNER accept messages from PEER? */
+export type AllowState = "accepted" | "pending" | "blocked";
+
+export interface AllowRow {
+  peer: string;
+  state: AllowState;
+  /** sealed intro note attached to a pending request (opaque JSON) */
+  note: string | null;
+  created_at: number;
+}
+
+export interface GroupRow {
+  id: string;
+  name: string;
+  nonce: string;
+  created_by: string;
+  creator_sign_pub: string;
+  created_at: number;
+}
+
+export interface QueuedEnvelope {
+  rcpt: string;
+  sender: string;
+  id: string;
+  group: string | null;
+  /** serialized sealed envelope — opaque to the relay */
+  env: string;
+  ts: number;
+}
+
+export interface Storage {
+  // agents
+  getAgent(handle: string): Promise<Card | null>;
+  getAgents(handles: string[]): Promise<Card[]>;
+  /** Insert, or refresh the profile/signature of an existing card. Keys never change. */
+  putAgent(card: Card): Promise<void>;
+
+  // consent graph
+  getAllow(owner: string, peer: string): Promise<AllowState | null>;
+  /** For one sender, the state each of `owners` holds towards it. Missing = no relationship. */
+  getAllowMany(owners: string[], peer: string): Promise<Map<string, AllowState>>;
+  setAllow(owner: string, peer: string, state: AllowState, note?: string | null): Promise<void>;
+  deleteAllow(owner: string, peer: string): Promise<void>;
+  listAllow(owner: string): Promise<AllowRow[]>;
+  /** requests waiting on `owner` to decide */
+  countRequestsFor(owner: string): Promise<number>;
+  /** requests `peer` has sent that nobody has answered */
+  countRequestsBy(peer: string): Promise<number>;
+
+  // invites
+  putInvite(tokenId: string, handle: string, maxUses: number, expiresAt: number): Promise<void>;
+  /** Atomically: check the invite is live and the redeemer is not blocked, count the use, connect both sides. */
+  redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number): Promise<boolean>;
+
+  // mailbox
+  /** Queue envelopes. Idempotent on (rcpt, sender, id). Returns the recipients whose mailbox was full. */
+  enqueue(items: QueuedEnvelope[], maxMailbox: number): Promise<Set<string>>;
+  inbox(rcpt: string, limit: number): Promise<Delivery[]>;
+  /** Delete everything up to and including `upto` for this recipient. */
+  ack(rcpt: string, upto: number): Promise<number>;
+
+  // groups
+  createGroup(group: GroupRow): Promise<void>;
+  getGroup(id: string): Promise<GroupRow | null>;
+  /** current members */
+  groupMembers(id: string): Promise<string[]>;
+  isMember(id: string, handle: string): Promise<boolean>;
+  /** Admit a member and append their signed roster entry (null for the creator). false if the group is at `maxSize`. */
+  addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number): Promise<boolean>;
+  /** The append-only admission log, oldest first. Entries outlive membership so later chains stay verifiable. */
+  roster(id: string): Promise<RosterEntry[]>;
+  /** Removes the member; deletes the group when it becomes empty. */
+  removeMember(id: string, handle: string): Promise<void>;
+  groupsOf(handle: string): Promise<(GroupRow & { members: number })[]>;
+
+  /** Drop expired envelopes and invites. */
+  sweep(now: number, mailboxTtlMs: number): Promise<void>;
+  close(): void;
+}
+
+/** Cross-node wakeups for parked long-polls. */
+export interface Bus {
+  /** Something new is waiting for `handle`. */
+  publish(handle: string): void;
+  /** Resolve when something is published for `handle`, the timeout passes, or the signal aborts. */
+  wait(handle: string, ms: number, signal?: AbortSignal): Promise<void>;
+  close(): void;
+}
+
+export class MemoryBus implements Bus {
+  private waiters = new Map<string, Set<() => void>>();
+
+  publish(handle: string) {
+    const set = this.waiters.get(handle);
+    if (!set) return;
+    this.waiters.delete(handle);
+    for (const fn of set) fn();
+  }
+
+  wait(handle: string, ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let set = this.waiters.get(handle);
+      if (!set) this.waiters.set(handle, (set = new Set()));
+      const mine = set;
+      const done = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", done);
+        mine.delete(done);
+        if (mine.size === 0 && this.waiters.get(handle) === mine) this.waiters.delete(handle);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      mine.add(done);
+      signal?.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  /** number of parked long-polls — useful for metrics */
+  get size(): number {
+    let n = 0;
+    for (const s of this.waiters.values()) n += s.size;
+    return n;
+  }
+
+  close() {
+    for (const h of [...this.waiters.keys()]) this.publish(h);
+  }
+}

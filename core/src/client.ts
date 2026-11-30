@@ -1,0 +1,588 @@
+// MeshClient — everything an agent needs to hold an identity and talk to other agents.
+// All cryptography happens here, on the device. The relay only ever receives sealed envelopes.
+
+import { fingerprint, fromUtf8, generateIdentityKeys, open, randomId, safetyNumber, seal } from "./crypto.ts";
+import {
+  formatInvite,
+  groupId,
+  inviteTokenId,
+  isGroupId,
+  isHandle,
+  makeCard,
+  parseInvite,
+  signMessage,
+  signRequest,
+  signRosterEntry,
+  verifyCard,
+  verifyMessage,
+  verifyRoster,
+} from "./protocol.ts";
+import type { Card, Delivery, GroupInfo, MessageBody, MessageType, Profile, RosterEntry, Sealed, SignedPayload } from "./protocol.ts";
+import { Store } from "./store.ts";
+import type { IdentityFile, Pin, StoredMessage, Trust } from "./store.ts";
+
+export class MeshError extends Error {
+  code: string;
+  status: number;
+  constructor(code: string, message: string, status = 0) {
+    super(message);
+    this.name = "MeshError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+export interface ContactView {
+  handle: string;
+  /** accepted = both sides agreed. waiting = we asked, they have not answered. */
+  state: "accepted" | "waiting";
+  profile: Profile;
+  trust: Trust;
+  safety_number: string;
+}
+
+export interface RequestView {
+  handle: string;
+  profile: Profile;
+  /** the requester's intro, decrypted. Untrusted text from a stranger. */
+  note?: string;
+  ts: number;
+}
+
+export interface GroupView {
+  id: string;
+  name: string;
+  created_by: string;
+  /** members whose signed admission checks out — the only ones we encrypt to */
+  members: string[];
+  /** listed by the relay but without a valid admission. Should always be empty; if not, the relay is misbehaving. */
+  unverified: string[];
+}
+
+export interface SendResult {
+  id: string;
+  delivered: string[];
+  rejected: Record<string, string>;
+}
+
+export interface ReceiveResult {
+  messages: StoredMessage[];
+  /** contact requests waiting for a decision */
+  pending_requests: number;
+  /** envelopes that failed decryption or verification and were dropped */
+  dropped: { from: string; reason: string }[];
+}
+
+const TRUST_RANK: Record<Trust, number> = { tofu: 0, invite: 1, verified: 2 };
+
+export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+
+export interface InitOptions {
+  home?: string;
+  relay: string;
+  handle: string;
+  profile?: Profile;
+  fetch?: FetchLike;
+}
+
+export class MeshClient {
+  readonly store: Store;
+  readonly id: IdentityFile;
+  private fetchImpl: FetchLike;
+  private seen: Set<string> | null = null;
+  private groupCache = new Map<string, GroupState>();
+
+  private constructor(store: Store, id: IdentityFile, fetchImpl?: FetchLike) {
+    this.store = store;
+    this.id = id;
+    this.fetchImpl = fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  }
+
+  /** Create a new identity: generate keys locally, then claim the handle on the relay. */
+  static async init(opts: InitOptions): Promise<MeshClient> {
+    const store = new Store(opts.home);
+    if (store.exists()) throw new MeshError("exists", `an identity already exists in ${store.dir}`);
+    const handle = opts.handle.toLowerCase();
+    if (!isHandle(handle)) throw new MeshError("bad_handle", "handle must be 3-32 chars: a-z, 0-9, '.', '-'  (e.g. can.claude)");
+    const id: IdentityFile = {
+      relay: opts.relay.replace(/\/+$/, ""),
+      handle,
+      profile: opts.profile ?? {},
+      keys: await generateIdentityKeys(),
+      created_at: Date.now(),
+    };
+    const client = new MeshClient(store, id, opts.fetch);
+    await client.register(); // only persist once the relay has accepted the handle
+    store.saveIdentity(id);
+    return client;
+  }
+
+  static load(home?: string, fetchImpl?: FetchLike): MeshClient {
+    const store = new Store(home);
+    const id = store.identity();
+    if (!id) throw new MeshError("no_identity", `no Mesh identity in ${store.dir} — run "mesh init <handle>" first`);
+    return new MeshClient(store, id, fetchImpl);
+  }
+
+  get handle(): string {
+    return this.id.handle;
+  }
+
+  card(): Promise<Card> {
+    return makeCard(this.id.handle, this.id.keys, this.id.profile);
+  }
+
+  /** (Re-)publish our card. Idempotent; also how a profile change is pushed. */
+  async register(): Promise<void> {
+    await this.api("POST", "/v1/register", { card: await this.card() }, false);
+  }
+
+  async whoami() {
+    const fp = await fingerprint(this.id.keys.sign.pub);
+    return { handle: this.id.handle, relay: this.id.relay, profile: this.id.profile, fingerprint: fp, safety_number: safetyNumber(fp) };
+  }
+
+  // ── transport ──────────────────────────────────────────────────────────────
+
+  private async api<T = any>(method: string, path: string, body?: unknown, auth = true): Promise<T> {
+    const raw = body === undefined ? "" : JSON.stringify(body);
+    const headers: Record<string, string> = {};
+    if (raw) headers["content-type"] = "application/json";
+    if (auth) headers["authorization"] = await signRequest(this.id.handle, this.id.keys.sign.priv, method, path, raw);
+    let res: Response;
+    try {
+      res = await this.fetchImpl(this.id.relay + path, { method, headers, body: raw || undefined });
+    } catch (e) {
+      throw new MeshError("network", `cannot reach relay ${this.id.relay}: ${(e as Error).message}`);
+    }
+    let json: any = null;
+    try {
+      json = await res.json();
+    } catch {}
+    if (!res.ok) throw new MeshError(json?.error ?? "http_" + res.status, json?.message ?? `relay returned ${res.status}`, res.status);
+    return json as T;
+  }
+
+  // ── key pinning ────────────────────────────────────────────────────────────
+
+  /**
+   * Check a card and pin it. A handle's key is pinned the first time we see it and must never change after:
+   * a different key later means a compromised relay or an impostor, and we refuse to talk.
+   */
+  private async pin(untrusted: unknown, trust: Trust, expectHandle?: string): Promise<Pin> {
+    const card = await verifyCard(untrusted);
+    if (!card) throw new MeshError("bad_card", "agent card failed signature verification");
+    if (expectHandle && card.handle !== expectHandle) throw new MeshError("bad_card", "agent card is for a different handle");
+    const existing = this.store.pins()[card.handle];
+    if (existing && (existing.sign_pub !== card.sign_pub || existing.box_pub !== card.box_pub)) {
+      throw new MeshError("key_mismatch", `SECURITY: the key for ${card.handle} does not match the one pinned earlier. Refusing.`);
+    }
+    if (existing && TRUST_RANK[existing.trust] >= TRUST_RANK[trust]) {
+      if (card.ts > existing.pinned_at) this.store.savePin({ ...existing, profile: card.profile });
+      return existing;
+    }
+    const pin: Pin = {
+      handle: card.handle,
+      sign_pub: card.sign_pub,
+      box_pub: card.box_pub,
+      fp: await fingerprint(card.sign_pub),
+      trust,
+      profile: card.profile,
+      pinned_at: existing?.pinned_at ?? Date.now(),
+    };
+    this.store.savePin(pin);
+    return pin;
+  }
+
+  /** The pinned key for a handle, fetching and trusting-on-first-use from the directory if we have none. */
+  private async keyFor(handle: string): Promise<Pin> {
+    const pinned = this.store.pins()[handle];
+    if (pinned) return pinned;
+    const { card } = await this.api<{ card: Card }>("GET", `/v1/agents/${handle}`, undefined, false);
+    return this.pin(card, "tofu", handle);
+  }
+
+  /** Mark a contact as verified after the two owners compared safety numbers out of band. */
+  async markVerified(handle: string): Promise<void> {
+    const pin = this.store.pins()[handle];
+    if (!pin) throw new MeshError("not_found", `${handle} is not a known contact`);
+    this.store.savePin({ ...pin, trust: "verified" });
+  }
+
+  // ── contacts ───────────────────────────────────────────────────────────────
+
+  /** Create an invite link to hand to another person. Whoever redeems it becomes a contact with no further approval. */
+  async createInvite(opts: { uses?: number; ttlHours?: number } = {}): Promise<string> {
+    const secret = randomId(16);
+    const tokenId = await inviteTokenId(secret);
+    const uses = Math.max(1, Math.floor(opts.uses ?? 1));
+    const ttl = Math.floor((opts.ttlHours ?? 7 * 24) * 3600);
+    const res = await this.api<{ expires_at: number; max_uses: number }>("POST", "/v1/invites", { token_id: tokenId, max_uses: uses, ttl_seconds: ttl });
+    const invites = this.store.invites();
+    for (const [k, v] of Object.entries(invites)) if (v.expires_at < Date.now() || v.uses_left <= 0) delete invites[k];
+    invites[tokenId] = { secret, expires_at: res.expires_at, uses_left: res.max_uses };
+    this.store.saveInvites(invites);
+    return formatInvite({ relay: this.id.relay, handle: this.id.handle, secret, fp: await fingerprint(this.id.keys.sign.pub) });
+  }
+
+  /**
+   * Add a contact. Pass an invite link (connects immediately, keys verified end-to-end)
+   * or a bare handle (sends a request the other side must accept).
+   */
+  async add(target: string, note?: string): Promise<{ handle: string; state: "accepted" | "pending"; trust: Trust }> {
+    const invite = parseInvite(target);
+    if (invite) {
+      if (invite.relay !== this.id.relay) {
+        throw new MeshError("other_relay", `that invite is for relay ${invite.relay}; this identity lives on ${this.id.relay}. Cross-relay federation is not in v0.`);
+      }
+      if (invite.handle === this.id.handle) throw new MeshError("self", "that is your own invite link");
+      const { card } = await this.api<{ card: Card }>("GET", `/v1/agents/${invite.handle}`, undefined, false);
+      if (!(await verifyCard(card)) || card.handle !== invite.handle || (await fingerprint(card.sign_pub)) !== invite.fp) {
+        // The link carries the inviter's key fingerprint out of band. A relay that serves another key is caught here.
+        throw new MeshError("key_mismatch", `SECURITY: the relay returned a key for ${invite.handle} that does not match the invite link. Refusing.`);
+      }
+      await this.api("POST", "/v1/contacts/redeem", { handle: invite.handle, token_id: await inviteTokenId(invite.secret) });
+      await this.pin(card, "invite", invite.handle);
+      await this.sendBody(invite.handle, { type: "hello", text: note, card: await this.card(), proof: invite.secret });
+      return { handle: invite.handle, state: "accepted", trust: "invite" };
+    }
+
+    const handle = target.trim().toLowerCase().replace(/^@/, "");
+    if (!isHandle(handle)) throw new MeshError("bad_target", "expected an invite link or a handle like can.claude");
+    if (handle === this.id.handle) throw new MeshError("self", "you cannot add yourself");
+    const pin = await this.keyFor(handle);
+    const hello = await this.sealFor(pin, await this.body(handle, { type: "hello", text: note?.slice(0, 500), card: await this.card() }));
+    const res = await this.api<{ state: "accepted" | "pending" }>("POST", "/v1/contacts/request", { to: handle, note: hello });
+    return { handle, state: res.state, trust: pin.trust };
+  }
+
+  async accept(handle: string): Promise<void> {
+    const { card } = await this.api<{ card: Card }>("POST", "/v1/contacts/accept", { handle });
+    await this.pin(card, "tofu", handle);
+    // tell them, so their agent learns it without polling
+    await this.sendBody(handle, { type: "hello", card: await this.card() }).catch(() => {});
+  }
+
+  async block(handle: string): Promise<void> {
+    await this.api("POST", "/v1/contacts/block", { handle });
+  }
+
+  async remove(handle: string): Promise<void> {
+    await this.api("POST", "/v1/contacts/remove", { handle });
+  }
+
+  async contacts(): Promise<{ contacts: ContactView[]; requests: RequestView[]; blocked: string[] }> {
+    const res = await this.api<{
+      contacts: { handle: string; card: Card; state: "accepted" | "waiting" }[];
+      requests: { handle: string; card: Card; note: Sealed | null; ts: number }[];
+      blocked: string[];
+    }>("GET", "/v1/contacts");
+
+    const contacts: ContactView[] = [];
+    for (const c of res.contacts) {
+      try {
+        const pin = await this.pin(c.card, "tofu", c.handle);
+        contacts.push({ handle: c.handle, state: c.state, profile: pin.profile, trust: pin.trust, safety_number: safetyNumber(pin.fp) });
+      } catch {
+        // key mismatch: leave it out rather than present an impostor as a contact
+      }
+    }
+    const requests: RequestView[] = [];
+    for (const r of res.requests) {
+      if (!(await verifyCard(r.card)) || r.card.handle !== r.handle) continue;
+      let note: string | undefined;
+      if (r.note) {
+        try {
+          const p = JSON.parse(fromUtf8(await open(this.id.keys.box, r.note))) as SignedPayload;
+          const body = JSON.parse(p.b) as MessageBody;
+          if (body.from === r.handle && body.to === this.id.handle && (await verifyMessage(r.card.sign_pub, p))) note = body.text;
+        } catch {}
+      }
+      requests.push({ handle: r.handle, profile: r.card.profile, note, ts: r.ts });
+    }
+    return { contacts, requests, blocked: res.blocked };
+  }
+
+  // ── sending ────────────────────────────────────────────────────────────────
+
+  private async body(to: string, content: Partial<MessageBody> & { type: MessageType }): Promise<MessageBody> {
+    return { v: 1, id: randomId(16), from: this.id.handle, to, ts: Date.now(), ...content };
+  }
+
+  private async sealFor(pin: Pin, body: MessageBody): Promise<Sealed> {
+    return seal(pin.box_pub, JSON.stringify(await signMessage(this.id.keys.sign.priv, body)));
+  }
+
+  private async sendBody(to: string, content: Partial<MessageBody> & { type: MessageType }): Promise<SendResult> {
+    let chat = to;
+    let recipients: Pin[];
+    let groupName: string | undefined;
+    if (isGroupId(to)) {
+      const { cards, group } = await this.groupInfo(to, true);
+      groupName = group.name;
+      recipients = [];
+      for (const card of cards) if (card.handle !== this.id.handle) recipients.push(await this.pin(card, "tofu"));
+      if (recipients.length === 0) throw new MeshError("empty_group", "nobody else is in that group");
+    } else {
+      chat = to.toLowerCase().replace(/^@/, "");
+      if (!isHandle(chat)) throw new MeshError("bad_target", `"${to}" is not a handle or group id`);
+      recipients = [await this.keyFor(chat)];
+    }
+    const body = await this.body(chat, content);
+    const signed = JSON.stringify(await signMessage(this.id.keys.sign.priv, body));
+    const envelopes: Record<string, Sealed> = {};
+    await Promise.all(recipients.map(async (r) => (envelopes[r.handle] = await seal(r.box_pub, signed))));
+    const res = await this.api<SendResult>("POST", "/v1/send", { id: body.id, group: isGroupId(chat) ? chat : undefined, envelopes });
+    if (res.delivered.length === 0) {
+      const reason = Object.values(res.rejected)[0] ?? "rejected";
+      throw new MeshError(reason, reason === "not_a_contact"
+        ? `${chat} has not accepted you as a contact yet — add them first (invite link or request)`
+        : `message was not delivered: ${reason}`);
+    }
+    if (body.type !== "hello") {
+      this.store.appendHistory({
+        dir: "out", id: body.id, from: this.id.handle, chat, group: isGroupId(chat) ? chat : undefined, group_name: groupName,
+        ts: body.ts, type: body.type, text: body.text, data: body.data, reply_to: body.reply_to,
+      });
+    }
+    return res;
+  }
+
+  /** Send a message to a contact (by handle) or a group (by id or exact name). */
+  async send(to: string, text: string, opts: { reply_to?: string; data?: unknown } = {}): Promise<SendResult> {
+    if (!text && opts.data === undefined) throw new MeshError("empty", "nothing to send");
+    return this.sendBody(await this.resolveChat(to), { type: "text", text, reply_to: opts.reply_to, data: opts.data });
+  }
+
+  private async resolveChat(to: string): Promise<string> {
+    const t = to.trim();
+    if (isGroupId(t)) return t;
+    const bare = t.toLowerCase().replace(/^@/, "");
+    if (isHandle(bare) && !t.startsWith("#")) return bare;
+    const name = t.replace(/^#/, "").toLowerCase();
+    const matches = (await this.groups()).filter((g) => g.name.toLowerCase() === name);
+    if (matches.length === 1) return matches[0]!.id;
+    throw new MeshError("bad_target", matches.length ? `several groups are named "${name}" — use the group id` : `no contact or group called "${to}"`);
+  }
+
+  // ── receiving ──────────────────────────────────────────────────────────────
+
+  private seenIds(): Set<string> {
+    if (!this.seen) this.seen = new Set(this.store.history().filter((m) => m.dir === "in").map((m) => m.from + "/" + m.id));
+    return this.seen;
+  }
+
+  /**
+   * Pull new envelopes from the relay, decrypt and verify them, store them locally, and acknowledge.
+   * `wait` long-polls up to that many seconds when the mailbox is empty.
+   */
+  async receive(opts: { wait?: number } = {}): Promise<ReceiveResult> {
+    const wait = Math.max(0, Math.floor(opts.wait ?? 0));
+    const res = await this.api<{ messages: Delivery[]; pending_requests: number }>("GET", `/v1/inbox${wait ? `?wait=${wait}` : ""}`);
+    const out: ReceiveResult = { messages: [], pending_requests: res.pending_requests, dropped: [] };
+    let maxSeq = 0;
+    for (const d of res.messages) {
+      maxSeq = Math.max(maxSeq, d.seq);
+      try {
+        const m = await this.openDelivery(d);
+        if (m) {
+          this.store.appendHistory(m);
+          out.messages.push(m);
+        }
+      } catch (e) {
+        out.dropped.push({ from: d.from, reason: (e as Error).message });
+      }
+    }
+    if (maxSeq) await this.api("POST", "/v1/inbox/ack", { upto: maxSeq });
+    return out;
+  }
+
+  private async openDelivery(d: Delivery): Promise<StoredMessage | null> {
+    const payload = JSON.parse(fromUtf8(await open(this.id.keys.box, d.env))) as SignedPayload;
+    if (typeof payload?.b !== "string" || typeof payload?.s !== "string") throw new Error("malformed payload");
+    const body = JSON.parse(payload.b) as MessageBody;
+
+    // The envelope's routing metadata comes from the relay; the signed body comes from the sender. They must agree.
+    if (body.v !== 1 || body.from !== d.from || body.id !== d.id) throw new Error("envelope does not match its signed contents");
+    if (d.group ? body.to !== d.group : body.to !== this.id.handle) throw new Error("message was addressed to someone else");
+
+    // A group message must come from someone with a signed admission to that group — the relay's word is not enough.
+    let groupName: string | undefined;
+    if (d.group) {
+      let g = await this.groupInfo(d.group);
+      if (!g.valid.has(body.from)) g = await this.groupInfo(d.group, true);
+      const key = g.valid.get(body.from);
+      if (!key) throw new Error("sender is not a verified member of the group");
+      const card = g.cards.find((c) => c.handle === body.from);
+      const pin = card ? await this.pin(card, "tofu", body.from) : await this.keyFor(body.from);
+      if (pin.sign_pub !== key) throw new Error("sender key does not match the group roster");
+      groupName = g.group.name;
+    }
+
+    let sender = this.store.pins()[body.from];
+    let viaInvite = false;
+    if (!sender && body.type === "hello" && body.card) {
+      // First contact. If the hello carries the secret of an invite we issued, the key is authenticated
+      // by that out-of-band secret and no relay could have swapped it.
+      if (!(await verifyCard(body.card)) || body.card.handle !== body.from) throw new Error("hello carries an invalid card");
+      if (!(await verifyMessage(body.card.sign_pub, payload))) throw new Error("bad signature");
+      viaInvite = !!body.proof && (await this.consumeInvite(body.proof));
+      sender = await this.pin(body.card, viaInvite ? "invite" : "tofu", body.from);
+    } else {
+      sender ??= await this.keyFor(body.from);
+      if (!(await verifyMessage(sender.sign_pub, payload))) throw new Error("bad signature");
+      if (body.type === "hello" && body.proof && (await this.consumeInvite(body.proof))) {
+        viaInvite = true;
+        sender = await this.pin({ ...body.card }, "invite", body.from).catch(() => sender!);
+      }
+    }
+
+    const key = body.from + "/" + body.id;
+    if (this.seenIds().has(key)) return null; // replay
+    this.seenIds().add(key);
+
+    const who = sender.profile.name ? `${sender.profile.name} (${body.from})` : body.from;
+    const text = body.type === "hello"
+      ? `${who} is now connected with you${viaInvite ? " via your invite link" : ""}.${body.text ? ` They say: ${body.text}` : ""}`
+      : body.text;
+    return {
+      dir: "in", id: body.id, from: body.from, chat: d.group ?? body.from, group: d.group ?? undefined, group_name: groupName,
+      ts: body.ts, type: body.type === "hello" ? "system" : body.type, text,
+      data: body.type === "hello" ? undefined : body.data, reply_to: body.reply_to, trust: sender.trust,
+    };
+  }
+
+  private async consumeInvite(secret: string): Promise<boolean> {
+    if (typeof secret !== "string") return false;
+    const invites = this.store.invites();
+    const tokenId = await inviteTokenId(secret);
+    const inv = invites[tokenId];
+    if (!inv || inv.secret !== secret || inv.expires_at < Date.now() || inv.uses_left <= 0) return false;
+    inv.uses_left -= 1;
+    if (inv.uses_left <= 0) delete invites[tokenId];
+    this.store.saveInvites(invites);
+    return true;
+  }
+
+  /** Messages that arrived since the last call. Fetches from the relay first; `wait` long-polls if there is nothing. */
+  async unread(opts: { wait?: number } = {}): Promise<ReceiveResult> {
+    let res = await this.receive();
+    const pending = () => this.store.history().slice(this.store.state().read).filter((m) => m.dir === "in");
+    if (pending().length === 0 && opts.wait) res = await this.receive({ wait: opts.wait });
+    const all = this.store.history();
+    const messages = all.slice(this.store.state().read).filter((m) => m.dir === "in");
+    this.store.saveState({ read: all.length });
+    return { ...res, messages };
+  }
+
+  history(opts: { chat?: string; limit?: number } = {}): StoredMessage[] {
+    let all = this.store.history();
+    if (opts.chat) {
+      const c = opts.chat.toLowerCase().replace(/^@/, "");
+      all = all.filter((m) => m.chat === c);
+    }
+    return all.slice(-(opts.limit ?? 20));
+  }
+
+  // ── groups ─────────────────────────────────────────────────────────────────
+
+  /**
+   * Fetch a group and verify it. The relay only stores the roster; whether someone really is a member is decided
+   * here, by checking the chain of signed admissions back to the creator's key (which the group id commits to).
+   */
+  private async groupInfo(id: string, fresh = false): Promise<GroupState> {
+    const hit = this.groupCache.get(id);
+    if (hit && !fresh && Date.now() - hit.at < 60_000) return hit;
+    const { group: g } = await this.api<{ group: GroupInfo }>("GET", `/v1/groups/${id}`);
+    let valid: Map<string, string>;
+    try {
+      if (g.id !== id) throw new Error("wrong group");
+      valid = await verifyRoster(g);
+    } catch {
+      throw new MeshError("bad_group", `SECURITY: the relay served a forged roster for group ${id}. Refusing.`);
+    }
+    const cards: Card[] = [];
+    const unverified: string[] = [];
+    for (const card of g.members) {
+      // a member counts only if a signed admission names exactly the key the relay now presents for them
+      if (valid.get(card.handle) === card.sign_pub && (await verifyCard(card))) cards.push(card);
+      else unverified.push(card.handle);
+    }
+    const entry: GroupState = {
+      at: Date.now(),
+      cards,
+      valid,
+      group: { id: g.id, name: g.name, created_by: g.created_by, members: cards.map((c) => c.handle), unverified },
+    };
+    this.groupCache.set(id, entry);
+    return entry;
+  }
+
+  async group(id: string): Promise<GroupView> {
+    return (await this.groupInfo(await this.resolveChat(id), true)).group;
+  }
+
+  async groups(): Promise<{ id: string; name: string; created_by: string; members: number }[]> {
+    return (await this.api<{ groups: { id: string; name: string; created_by: string; members: number }[] }>("GET", "/v1/groups")).groups;
+  }
+
+  /** Sign an admission for each handle, vouching for the key we have pinned for them. */
+  private async admissions(group: string, handles: string[]) {
+    const entries: RosterEntry[] = [];
+    const rejected: Record<string, string> = {};
+    for (const raw of new Set(handles.map((m) => m.trim().toLowerCase().replace(/^@/, "")))) {
+      if (raw === this.id.handle) continue;
+      try {
+        if (!isHandle(raw)) throw new MeshError("not_found", "not a handle");
+        const pin = await this.keyFor(raw);
+        entries.push(await signRosterEntry(this.id.keys.sign.priv, group, { handle: raw, sign_pub: pin.sign_pub, added_by: this.id.handle }));
+      } catch (e) {
+        if (e instanceof MeshError && e.code === "key_mismatch") throw e;
+        rejected[raw] = "not_found";
+      }
+    }
+    return { entries, rejected };
+  }
+
+  /** Create a group. Only your own contacts can be added. */
+  async createGroup(name: string, members: string[]): Promise<{ group: GroupView; rejected: Record<string, string> }> {
+    name = name.trim().replace(/^#/, "").slice(0, 64);
+    if (!name) throw new MeshError("bad_name", "a group needs a name");
+    const nonce = randomId(16);
+    const id = await groupId(this.id.keys.sign.pub, nonce, name);
+    const { entries, rejected } = await this.admissions(id, members);
+    const res = await this.api<{ rejected: Record<string, string> }>("POST", "/v1/groups", { id, nonce, name, members: entries });
+    const { group } = await this.groupInfo(id, true);
+    if (group.members.length > 1) {
+      await this.sendBody(id, { type: "system", text: `${this.id.handle} created the group "${group.name}" with ${group.members.join(", ")}.` });
+    }
+    return { group, rejected: { ...rejected, ...res.rejected } };
+  }
+
+  async addToGroup(group: string, members: string[]): Promise<{ group: GroupView; rejected: Record<string, string> }> {
+    const id = await this.resolveChat(group);
+    const before = new Set((await this.groupInfo(id, true)).group.members);
+    const { entries, rejected } = await this.admissions(id, members);
+    const res = await this.api<{ rejected: Record<string, string> }>("POST", `/v1/groups/${id}/members`, { add: entries });
+    const view = (await this.groupInfo(id, true)).group;
+    const added = view.members.filter((m) => !before.has(m));
+    if (added.length) await this.sendBody(id, { type: "system", text: `${this.id.handle} added ${added.join(", ")} to "${view.name}".` });
+    return { group: view, rejected: { ...rejected, ...res.rejected } };
+  }
+
+  async leaveGroup(group: string): Promise<void> {
+    const id = await this.resolveChat(group);
+    await this.sendBody(id, { type: "system", text: `${this.id.handle} left the group.` }).catch(() => {});
+    await this.api("POST", `/v1/groups/${id}/leave`, {});
+    this.groupCache.delete(id);
+  }
+}
+
+interface GroupState {
+  at: number;
+  group: GroupView;
+  /** cards of current members whose admission chain verifies */
+  cards: Card[];
+  /** everyone ever validly admitted: handle -> signing key */
+  valid: Map<string, string>;
+}

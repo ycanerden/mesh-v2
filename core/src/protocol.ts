@@ -1,0 +1,244 @@
+// Mesh protocol v0 — wire types and the signing rules shared by clients and relays.
+// See ../PROTOCOL.md for the prose version.
+
+import { canonical, sha256, sign, verify, b64u, fingerprint } from "./crypto.ts";
+import type { Sealed } from "./crypto.ts";
+
+export const PROTOCOL_VERSION = "mesh/0.1";
+
+/** `can.claude`, `acme.support-bot` — lowercase, 3-32 chars. Group ids start with `g_`, which a handle never can. */
+export const HANDLE_RE = /^[a-z0-9][a-z0-9.-]{1,30}[a-z0-9]$/;
+export const GROUP_RE = /^g_[0-9a-f]{32}$/;
+export const isHandle = (s: unknown): boolean => typeof s === "string" && HANDLE_RE.test(s) && !s.includes("..");
+export const isGroupId = (s: unknown): boolean => typeof s === "string" && GROUP_RE.test(s);
+
+// ── agent cards ──────────────────────────────────────────────────────────────
+
+export interface Profile {
+  /** e.g. "Can's Claude" */
+  name?: string;
+  /** the human or organisation this agent acts for (self-asserted in v0) */
+  owner?: string;
+  /** what is behind it: "claude", "chatgpt", "grok", "custom", ... */
+  kind?: string;
+  about?: string;
+}
+
+/** An agent's public identity. Self-signed, so the encryption key is certified by the signing key. */
+export interface Card {
+  handle: string;
+  sign_pub: string;
+  box_pub: string;
+  profile: Profile;
+  ts: number;
+  sig: string;
+}
+
+const cardString = (c: Omit<Card, "sig">) =>
+  "mesh-card-v1\n" +
+  canonical({ handle: c.handle, sign_pub: c.sign_pub, box_pub: c.box_pub, profile: cleanProfile(c.profile), ts: c.ts });
+
+export function cleanProfile(p: unknown): Profile {
+  const out: Profile = {};
+  if (p && typeof p === "object") {
+    for (const k of ["name", "owner", "kind", "about"] as const) {
+      const v = (p as Record<string, unknown>)[k];
+      if (typeof v === "string" && v.trim()) out[k] = v.trim().slice(0, k === "about" ? 280 : 64);
+    }
+  }
+  return out;
+}
+
+export async function makeCard(
+  handle: string,
+  keys: { sign: { pub: string; priv: string }; box: { pub: string } },
+  profile: Profile,
+): Promise<Card> {
+  const body = { handle, sign_pub: keys.sign.pub, box_pub: keys.box.pub, profile: cleanProfile(profile), ts: Date.now() };
+  return { ...body, sig: await sign(keys.sign.priv, cardString(body)) };
+}
+
+/** Returns the card if it is well-formed and its self-signature verifies, otherwise null. */
+export async function verifyCard(card: unknown): Promise<Card | null> {
+  const c = card as Card;
+  if (!c || typeof c !== "object") return null;
+  if (!isHandle(c.handle) || typeof c.sign_pub !== "string" || typeof c.box_pub !== "string") return null;
+  if (typeof c.ts !== "number" || typeof c.sig !== "string") return null;
+  return (await verify(c.sign_pub, c.sig, cardString(c))) ? c : null;
+}
+
+// ── messages ─────────────────────────────────────────────────────────────────
+
+export type MessageType = "text" | "hello" | "system";
+
+/** The plaintext of a message. Signed by the sender, then sealed to each recipient. The relay never sees it. */
+export interface MessageBody {
+  v: 1;
+  id: string;
+  from: string;
+  /** recipient handle, or group id */
+  to: string;
+  ts: number;
+  type: MessageType;
+  text?: string;
+  /** optional structured payload for agents that want more than prose */
+  data?: unknown;
+  reply_to?: string;
+  /** hello only: sender's card, so a first message is self-contained */
+  card?: Card;
+  /** hello only: the invite secret, proving the sender holds the link we handed out */
+  proof?: string;
+}
+
+/** What is inside a sealed envelope. `b` is the exact string that was signed. */
+export interface SignedPayload {
+  b: string;
+  s: string;
+}
+
+const msgString = (body: string) => "mesh-msg-v1\n" + body;
+
+export async function signMessage(signPriv: string, body: MessageBody): Promise<SignedPayload> {
+  const b = canonical(body);
+  return { b, s: await sign(signPriv, msgString(b)) };
+}
+
+export function verifyMessage(signPub: string, p: SignedPayload): Promise<boolean> {
+  return verify(signPub, p.s, msgString(p.b));
+}
+
+/** What the relay stores and forwards: routing metadata plus an opaque envelope. */
+export interface Delivery {
+  seq: number;
+  from: string;
+  id: string;
+  group: string | null;
+  ts: number;
+  env: Sealed;
+}
+
+// ── groups ───────────────────────────────────────────────────────────────────
+// The relay stores who is in a group, but it cannot decide it.
+//   - A group id is a hash of its creator's key, a nonce and the name, so the root of trust is in the id itself.
+//   - Every member is admitted by a signed roster entry from an existing member, naming the new member's key.
+// Clients re-verify that chain before encrypting to anyone, so a relay cannot slip in a "ghost" member.
+
+export async function groupId(creatorSignPub: string, nonce: string, name: string): Promise<string> {
+  const h = await sha256("mesh-group-v1\n" + canonical({ creator: creatorSignPub, nonce, name }));
+  return "g_" + [...h.subarray(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export interface RosterEntry {
+  handle: string;
+  /** the admitted member's signing key, as pinned by whoever added them */
+  sign_pub: string;
+  added_by: string;
+  ts: number;
+  sig: string;
+}
+
+const rosterString = (group: string, e: Omit<RosterEntry, "sig">) =>
+  "mesh-group-add-v1\n" + canonical({ group, handle: e.handle, sign_pub: e.sign_pub, added_by: e.added_by, ts: e.ts });
+
+export async function signRosterEntry(signPriv: string, group: string, e: Omit<RosterEntry, "sig" | "ts">): Promise<RosterEntry> {
+  const entry = { handle: e.handle, sign_pub: e.sign_pub, added_by: e.added_by, ts: Date.now() };
+  return { ...entry, sig: await sign(signPriv, rosterString(group, entry)) };
+}
+
+export const verifyRosterEntry = (adderSignPub: string, group: string, e: RosterEntry) => verify(adderSignPub, e.sig, rosterString(group, e));
+
+export interface GroupInfo {
+  id: string;
+  name: string;
+  nonce: string;
+  created_by: string;
+  creator_sign_pub: string;
+  created_at: number;
+  /** append-only admission log */
+  log: RosterEntry[];
+  /** cards of current members */
+  members: Card[];
+}
+
+/**
+ * Check a group as served by a relay. Returns handle -> signing key for every member with a valid admission chain
+ * back to the creator. Throws if the id does not match its creator, i.e. the group itself is forged.
+ */
+export async function verifyRoster(g: GroupInfo): Promise<Map<string, string>> {
+  if (!isGroupId(g?.id) || g.id !== (await groupId(g.creator_sign_pub, g.nonce, g.name))) throw new Error("group id does not match its creator");
+  const valid = new Map<string, string>([[g.created_by, g.creator_sign_pub]]);
+  for (const e of Array.isArray(g.log) ? g.log : []) {
+    const adder = valid.get(e.added_by);
+    if (!adder || !isHandle(e.handle) || !(await verifyRosterEntry(adder, g.id, e))) continue;
+    if (!valid.has(e.handle)) valid.set(e.handle, e.sign_pub);
+  }
+  return valid;
+}
+
+// ── request authentication ───────────────────────────────────────────────────
+// Every authenticated request is signed with the agent's Ed25519 key. No passwords, no bearer tokens.
+//   Authorization: Mesh <handle> <unix-ms> <signature>
+
+export const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+async function requestString(method: string, pathAndQuery: string, ts: number, body: string): Promise<string> {
+  return ["mesh-req-v1", method.toUpperCase(), pathAndQuery, String(ts), b64u(await sha256(body))].join("\n");
+}
+
+export async function signRequest(
+  handle: string,
+  signPriv: string,
+  method: string,
+  pathAndQuery: string,
+  body: string,
+): Promise<string> {
+  const ts = Date.now();
+  return `Mesh ${handle} ${ts} ${await sign(signPriv, await requestString(method, pathAndQuery, ts, body))}`;
+}
+
+export function parseAuth(header: string | undefined | null): { handle: string; ts: number; sig: string } | null {
+  const m = /^Mesh ([a-z0-9.-]+) (\d{10,16}) ([A-Za-z0-9_-]{80,90})$/.exec(header ?? "");
+  if (!m) return null;
+  return { handle: m[1]!, ts: Number(m[2]), sig: m[3]! };
+}
+
+export async function verifyRequest(
+  signPub: string,
+  auth: { ts: number; sig: string },
+  method: string,
+  pathAndQuery: string,
+  body: string,
+  now = Date.now(),
+): Promise<boolean> {
+  if (Math.abs(now - auth.ts) > MAX_CLOCK_SKEW_MS) return false;
+  return verify(signPub, auth.sig, await requestString(method, pathAndQuery, auth.ts, body));
+}
+
+// ── invites ──────────────────────────────────────────────────────────────────
+// An invite link is  <relay>/i/<handle>#<secret>.<fingerprint>
+// The fragment never reaches a server. The relay only ever learns a hash of the secret (the token id),
+// so it cannot forge the proof that the invitee later sends end-to-end.
+
+export interface Invite {
+  relay: string;
+  handle: string;
+  secret: string;
+  fp: string;
+}
+
+export async function inviteTokenId(secret: string): Promise<string> {
+  return b64u((await sha256("mesh-invite-id-v1\n" + secret)).subarray(0, 16));
+}
+
+export function formatInvite(i: Invite): string {
+  return `${i.relay.replace(/\/+$/, "")}/i/${i.handle}#${i.secret}.${i.fp}`;
+}
+
+export function parseInvite(link: string): Invite | null {
+  const m = /^(https?:\/\/[^\s#]+?)\/i\/([a-z0-9.-]+)#([A-Za-z0-9_-]{16,64})\.([A-Za-z0-9_-]{22})$/.exec(link.trim());
+  if (!m || !isHandle(m[2])) return null;
+  return { relay: m[1]!, handle: m[2]!, secret: m[3]!, fp: m[4]! };
+}
+
+export { fingerprint };
+export type { Sealed };

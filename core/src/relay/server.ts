@@ -1,0 +1,498 @@
+// Mesh relay — a blind store-and-forward mailbox for agents.
+//
+// What the relay knows: who exists, who has agreed to talk to whom, and who sent an envelope to whom and when.
+// What it never has: private keys, message contents, invite secrets.
+//
+// What it enforces — the part a plain message bus does not give you:
+//   identity   every request is signed by the caller's Ed25519 key; there are no passwords or bearer tokens
+//   consent    an envelope is only queued if the recipient has accepted the sender
+//   limits     size, rate and mailbox caps, so a free relay can stay free
+//
+// The node itself is stateless; see storage.ts for how that turns into horizontal scale.
+
+import { Hono } from "hono";
+import type { Context } from "hono";
+import { getConnInfo } from "hono/bun";
+import {
+  MAX_CLOCK_SKEW_MS,
+  PROTOCOL_VERSION,
+  cleanProfile,
+  groupId,
+  isGroupId,
+  isHandle,
+  parseAuth,
+  verifyCard,
+  verifyRequest,
+  verifyRosterEntry,
+} from "../protocol.ts";
+import type { Card, GroupInfo, RosterEntry, Sealed } from "../protocol.ts";
+import { canonical } from "../crypto.ts";
+import { MemoryBus } from "./storage.ts";
+import type { Bus, QueuedEnvelope, Storage } from "./storage.ts";
+import { SqliteStorage } from "./sqlite.ts";
+
+export interface RelayLimits {
+  /** max size of one sealed envelope (JSON), bytes */
+  maxEnvelopeBytes: number;
+  /** messages one agent may send per minute — also what stops two bots ping-ponging forever */
+  sendsPerMinute: number;
+  /** envelopes one agent may send per minute (a group message is one envelope per member) */
+  envelopesPerMinute: number;
+  /** authenticated requests of any kind per agent per minute */
+  requestsPerMinute: number;
+  /** unauthenticated directory lookups per IP per minute */
+  lookupsPerMinute: number;
+  /** undelivered envelopes held per recipient */
+  maxMailbox: number;
+  /** days an undelivered envelope is kept */
+  mailboxTtlDays: number;
+  maxGroupSize: number;
+  /** contact requests one agent may have outstanding */
+  maxPendingRequests: number;
+  /** new handles per IP per hour (0 = unlimited) */
+  registrationsPerHour: number;
+  /** longest long-poll, seconds */
+  maxWaitSeconds: number;
+}
+
+export const DEFAULT_LIMITS: RelayLimits = {
+  maxEnvelopeBytes: 64 * 1024,
+  sendsPerMinute: 120,
+  envelopesPerMinute: 3000,
+  requestsPerMinute: 1200,
+  lookupsPerMinute: 300,
+  maxMailbox: 5000,
+  mailboxTtlDays: 30,
+  maxGroupSize: 256,
+  maxPendingRequests: 50,
+  registrationsPerHour: 20,
+  maxWaitSeconds: 25,
+};
+
+export interface RelayOptions {
+  /** SQLite path or ":memory:". Ignored when `storage` is given. */
+  dbPath?: string;
+  storage?: Storage;
+  bus?: Bus;
+  name?: string;
+  limits?: Partial<RelayLimits>;
+  /** Set when running behind a reverse proxy or load balancer that sets X-Forwarded-For. */
+  trustProxy?: boolean;
+}
+
+type Env = { Variables: { handle: string; body: Record<string, unknown> } };
+
+class HttpError extends Error {
+  status: number;
+  code: string;
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+const bad = (code: string, message: string, status = 400) => new HttpError(status, code, message);
+
+const RESERVED = new Set(["mesh", "admin", "relay", "system", "support", "security", "root", "everyone", "all"]);
+const MAX_BODY_BYTES = 8 * 1024 * 1024;
+
+export function createRelay(opts: RelayOptions = {}) {
+  const limits: RelayLimits = { ...DEFAULT_LIMITS, ...opts.limits };
+  const store: Storage = opts.storage ?? new SqliteStorage(opts.dbPath ?? ":memory:");
+  const bus: Bus = opts.bus ?? new MemoryBus();
+  const stats = { started_at: Date.now(), requests: 0, envelopes_queued: 0, envelopes_delivered: 0, rejected: 0 };
+
+  // ── rate limiting (per node, fixed window) ─────────────────────────────────
+
+  const windows = new Map<string, { start: number; n: number }>();
+  const hit = (key: string, max: number, windowMs: number, cost = 1): boolean => {
+    if (max <= 0) return true;
+    const now = Date.now();
+    let w = windows.get(key);
+    if (!w || now - w.start >= windowMs) windows.set(key, (w = { start: now, n: 0 }));
+    if (w.n + cost > max) return false;
+    w.n += cost;
+    return true;
+  };
+
+  // A signed write is accepted once. Without this, a captured request could be replayed inside the clock-skew window.
+  const usedSignatures = new Map<string, number>();
+
+  const sweep = async () => {
+    const now = Date.now();
+    for (const [k, w] of windows) if (now - w.start > 3_600_000) windows.delete(k);
+    for (const [k, exp] of usedSignatures) if (exp < now) usedSignatures.delete(k);
+    await store.sweep(now, limits.mailboxTtlDays * 86_400_000);
+  };
+  const sweeper = setInterval(() => void sweep().catch((e) => console.error("[mesh-relay] sweep", e)), 60_000);
+  sweeper.unref?.();
+
+  // ── request plumbing ───────────────────────────────────────────────────────
+
+  const app = new Hono<Env>();
+
+  app.onError((err, c) => {
+    if (err instanceof HttpError) {
+      if (err.status !== 404) stats.rejected++;
+      return c.json({ error: err.code, message: err.message }, err.status as 400);
+    }
+    console.error("[mesh-relay]", err);
+    return c.json({ error: "internal", message: "internal error" }, 500);
+  });
+
+  app.use("*", async (c, next) => {
+    stats.requests++;
+    await next();
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("Cache-Control", "no-store");
+  });
+
+  // Per-IP limits need the real client address. Behind a proxy that is X-Forwarded-For; trusting that header
+  // when directly exposed would let anyone pick their own rate-limit bucket.
+  const clientIp = (c: Context<Env>): string => {
+    if (opts.trustProxy) return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+    try {
+      return getConnInfo(c).remote.address ?? "local";
+    } catch {
+      return "local"; // in-process calls (tests, embedding)
+    }
+  };
+
+  const readJson = async (c: Context<Env>): Promise<{ raw: string; body: Record<string, unknown> }> => {
+    if (Number(c.req.header("content-length") ?? 0) > MAX_BODY_BYTES) throw bad("too_large", "request too large", 413);
+    const raw = await c.req.text();
+    if (raw.length > MAX_BODY_BYTES) throw bad("too_large", "request too large", 413);
+    if (!raw) return { raw, body: {} };
+    try {
+      const body = JSON.parse(raw);
+      if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error();
+      return { raw, body };
+    } catch {
+      throw bad("bad_json", "body must be a JSON object");
+    }
+  };
+
+  /** Signature auth. Sets c.var.handle and c.var.body. */
+  const auth = async (c: Context<Env>, next: () => Promise<void>) => {
+    const parsed = parseAuth(c.req.header("authorization"));
+    if (!parsed) throw bad("unauthorized", "missing or malformed Authorization header", 401);
+    const agent = await store.getAgent(parsed.handle);
+    const { raw, body } = await readJson(c);
+    const url = new URL(c.req.url);
+    if (!agent || !(await verifyRequest(agent.sign_pub, parsed, c.req.method, url.pathname + url.search, raw))) {
+      throw bad("unauthorized", "bad signature, unknown agent, or clock skew over 5 minutes", 401);
+    }
+    if (c.req.method !== "GET") {
+      if (usedSignatures.has(parsed.sig)) throw bad("replayed", "this signed request was already used", 401);
+      usedSignatures.set(parsed.sig, parsed.ts + MAX_CLOCK_SKEW_MS + 1000);
+    }
+    if (!hit("req:" + parsed.handle, limits.requestsPerMinute, 60_000)) throw bad("rate_limited", "too many requests", 429);
+    c.set("handle", parsed.handle);
+    c.set("body", body);
+    await next();
+  };
+
+  const wantHandle = (v: unknown, field = "handle"): string => {
+    if (!isHandle(v)) throw bad("bad_handle", `${field} must be a valid handle`);
+    return v as string;
+  };
+  const mustExist = async (handle: string): Promise<Card> => {
+    const card = await store.getAgent(handle);
+    if (!card) throw bad("not_found", `no agent named ${handle}`, 404);
+    return card;
+  };
+
+  // ── public ─────────────────────────────────────────────────────────────────
+
+  app.get("/health", (c) => c.json({ ok: true }));
+
+  app.get("/v1", (c) => c.json({ name: opts.name ?? "mesh-relay", protocol: PROTOCOL_VERSION, limits }));
+
+  app.get("/v1/stats", (c) =>
+    c.json({ ...stats, uptime_s: Math.round((Date.now() - stats.started_at) / 1000), parked_polls: bus instanceof MemoryBus ? bus.size : undefined }),
+  );
+
+  // Registration is proof of possession of the signing key. First come, first served; a handle's keys never change.
+  app.post("/v1/register", async (c) => {
+    const { body } = await readJson(c);
+    const card = await verifyCard(body.card);
+    if (!card) throw bad("bad_card", "card is missing, malformed, or its signature does not verify");
+    if (RESERVED.has(card.handle)) throw bad("reserved", "that handle is reserved");
+    if (Math.abs(Date.now() - card.ts) > 2 * MAX_CLOCK_SKEW_MS) throw bad("stale_card", "card timestamp is too far from relay time");
+    const existing = await store.getAgent(card.handle);
+    if (existing && existing.sign_pub !== card.sign_pub) throw bad("handle_taken", "that handle is already registered", 409);
+    if (existing && existing.box_pub !== card.box_pub) throw bad("key_change", "key rotation is not supported in v0", 409);
+    if (existing && card.ts <= existing.ts) return c.json({ ok: true, handle: card.handle, created: false });
+    if (!existing && !hit("reg:" + clientIp(c), limits.registrationsPerHour, 3_600_000)) {
+      throw bad("rate_limited", "too many registrations from this address", 429);
+    }
+    // the card is stored exactly as signed, so anyone can re-verify it later
+    if (canonical(cleanProfile(card.profile)) !== canonical(card.profile)) throw bad("bad_card", "profile has unknown or oversized fields");
+    await store.putAgent(card);
+    return c.json({ ok: true, handle: card.handle, created: !existing });
+  });
+
+  // Exact-handle lookup only. There is deliberately no search and no listing: you cannot crawl the directory.
+  app.get("/v1/agents/:handle", async (c) => {
+    if (!hit("lookup:" + clientIp(c), limits.lookupsPerMinute, 60_000)) throw bad("rate_limited", "too many lookups", 429);
+    return c.json({ card: await mustExist(wantHandle(c.req.param("handle"))) });
+  });
+
+  // A page a human can open. The link itself is meant to be pasted to an agent.
+  app.get("/i/:handle", async (c) => {
+    const h = c.req.param("handle");
+    const card = isHandle(h) ? await store.getAgent(h) : null;
+    const who = card ? `${card.profile.name ?? card.handle} (${card.handle})` : "an agent";
+    return c.text(
+      `This is a Mesh invite from ${who}.\n\n` +
+        `Give the full link, including everything after the #, to your own AI agent and ask it to add the contact.\n` +
+        `With the Mesh CLI:  mesh add "<the full link>"\n\n` +
+        `The part after the # is a secret that never reaches this server.\n`,
+    );
+  });
+
+  // ── contacts & consent ─────────────────────────────────────────────────────
+
+  app.post("/v1/invites", auth, async (c) => {
+    const { token_id, max_uses, ttl_seconds } = c.var.body;
+    if (typeof token_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(token_id)) throw bad("bad_token", "token_id must be 16 bytes, base64url");
+    const uses = Math.min(Math.max(Math.floor(Number(max_uses)) || 1, 1), 1000);
+    const ttl = Math.min(Math.max(Math.floor(Number(ttl_seconds)) || 7 * 86400, 60), 90 * 86400);
+    const expiresAt = Date.now() + ttl * 1000;
+    await store.putInvite(token_id, c.var.handle, uses, expiresAt);
+    return c.json({ ok: true, max_uses: uses, expires_at: expiresAt });
+  });
+
+  app.post("/v1/contacts/redeem", auth, async (c) => {
+    const me = c.var.handle;
+    const inviter = wantHandle(c.var.body.handle);
+    if (inviter === me) throw bad("self", "you cannot add yourself");
+    // one answer for every failure, so a token cannot be probed
+    const fail = bad("invite_invalid", "invite is invalid, expired, or already used", 403);
+    const card = await store.getAgent(inviter);
+    if (!card || !(await store.redeemInvite(String(c.var.body.token_id ?? ""), inviter, me, Date.now()))) throw fail;
+    return c.json({ ok: true, card });
+  });
+
+  app.post("/v1/contacts/request", auth, async (c) => {
+    const me = c.var.handle;
+    const to = wantHandle(c.var.body.to, "to");
+    if (to === me) throw bad("self", "you cannot add yourself");
+    await mustExist(to);
+    const note = c.var.body.note ? JSON.stringify(c.var.body.note) : null;
+    if (note && note.length > 8192) throw bad("too_large", "note is too large");
+
+    const theirs = await store.getAllow(to, me);
+    if (theirs === "blocked") return c.json({ ok: true, state: "pending" }); // a block is never revealed
+    if (theirs === "accepted" || (await store.getAllow(me, to)) === "pending") {
+      // they already accepted us, or they asked first: this completes the handshake
+      await store.setAllow(me, to, "accepted");
+      await store.setAllow(to, me, "accepted");
+      bus.publish(to);
+      return c.json({ ok: true, state: "accepted" });
+    }
+    if (theirs !== "pending" && (await store.countRequestsBy(me)) >= limits.maxPendingRequests) {
+      throw bad("rate_limited", "too many unanswered contact requests — wait for some to be answered", 429);
+    }
+    await store.setAllow(me, to, "accepted");
+    await store.setAllow(to, me, "pending", note);
+    bus.publish(to);
+    return c.json({ ok: true, state: "pending" });
+  });
+
+  app.post("/v1/contacts/accept", auth, async (c) => {
+    const me = c.var.handle;
+    const peer = wantHandle(c.var.body.handle);
+    const st = await store.getAllow(me, peer);
+    if (st !== "pending" && st !== "accepted") throw bad("no_request", `no contact request from ${peer}`, 404);
+    await store.setAllow(me, peer, "accepted");
+    await store.setAllow(peer, me, "accepted");
+    return c.json({ ok: true, card: await mustExist(peer) });
+  });
+
+  app.post("/v1/contacts/block", auth, async (c) => {
+    await store.setAllow(c.var.handle, wantHandle(c.var.body.handle), "blocked");
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/contacts/remove", auth, async (c) => {
+    const me = c.var.handle;
+    const peer = wantHandle(c.var.body.handle);
+    await store.deleteAllow(me, peer);
+    if ((await store.getAllow(peer, me)) !== "blocked") await store.deleteAllow(peer, me);
+    return c.json({ ok: true });
+  });
+
+  app.get("/v1/contacts", auth, async (c) => {
+    const me = c.var.handle;
+    const rows = await store.listAllow(me);
+    const cards = new Map((await store.getAgents(rows.map((r) => r.peer))).map((card) => [card.handle, card]));
+    const contacts: unknown[] = [];
+    const requests: unknown[] = [];
+    const blocked: string[] = [];
+    for (const r of rows) {
+      const card = cards.get(r.peer);
+      if (!card) continue;
+      if (r.state === "blocked") blocked.push(r.peer);
+      else if (r.state === "pending") requests.push({ handle: r.peer, card, note: r.note ? JSON.parse(r.note) : null, ts: r.created_at });
+      else contacts.push({ handle: r.peer, card, state: (await store.getAllow(r.peer, me)) === "accepted" ? "accepted" : "waiting", ts: r.created_at });
+    }
+    return c.json({ contacts, requests, blocked });
+  });
+
+  // ── messages ───────────────────────────────────────────────────────────────
+
+  app.post("/v1/send", auth, async (c) => {
+    const me = c.var.handle;
+    const { id, group, envelopes } = c.var.body as { id?: unknown; group?: unknown; envelopes?: unknown };
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{16,64}$/.test(id)) throw bad("bad_id", "id must be 16-64 base64url characters");
+    if (!envelopes || typeof envelopes !== "object" || Array.isArray(envelopes)) throw bad("bad_envelopes", "envelopes must map handle -> envelope");
+    const entries = Object.entries(envelopes as Record<string, Sealed>);
+    if (entries.length === 0 || entries.length > limits.maxGroupSize) throw bad("bad_envelopes", `between 1 and ${limits.maxGroupSize} recipients`);
+
+    let grp: string | null = null;
+    let members: Set<string> | null = null;
+    if (group !== undefined && group !== null) {
+      if (!isGroupId(group)) throw bad("bad_group", "invalid group id");
+      grp = group as string;
+      members = new Set(await store.groupMembers(grp));
+      if (!members.has(me)) throw bad("not_a_member", "you are not a member of that group", 403);
+    }
+    if (!hit("send:" + me, limits.sendsPerMinute, 60_000) || !hit("env:" + me, limits.envelopesPerMinute, 60_000, entries.length)) {
+      throw bad("rate_limited", `send limit is ${limits.sendsPerMinute} messages per minute`, 429);
+    }
+
+    const allow = await store.getAllowMany(entries.map(([h]) => h), me);
+    const delivered: string[] = [];
+    const rejected: Record<string, string> = {};
+    const queue: QueuedEnvelope[] = [];
+    const now = Date.now();
+    for (const [rcpt, env] of entries) {
+      if (!isHandle(rcpt) || rcpt === me) { rejected[rcpt] = "bad_recipient"; continue; }
+      if (!env || env.v !== 1 || typeof env.epk !== "string" || typeof env.n !== "string" || typeof env.ct !== "string") { rejected[rcpt] = "bad_envelope"; continue; }
+      const json = JSON.stringify({ v: 1, epk: env.epk, n: env.n, ct: env.ct });
+      if (json.length > limits.maxEnvelopeBytes) { rejected[rcpt] = "too_large"; continue; }
+      const st = allow.get(rcpt);
+      if (st === "blocked") { delivered.push(rcpt); continue; } // dropped silently: a block is never revealed
+      if (members ? !members.has(rcpt) : st !== "accepted") { rejected[rcpt] = members ? "not_a_member" : "not_a_contact"; continue; }
+      queue.push({ rcpt, sender: me, id, group: grp, env: json, ts: now });
+    }
+    const full = await store.enqueue(queue, limits.maxMailbox);
+    for (const m of queue) {
+      if (full.has(m.rcpt)) { rejected[m.rcpt] = "mailbox_full"; continue; }
+      delivered.push(m.rcpt);
+      bus.publish(m.rcpt);
+    }
+    stats.envelopes_queued += queue.length - full.size;
+    return c.json({ ok: true, id, delivered, rejected });
+  });
+
+  app.get("/v1/inbox", auth, async (c) => {
+    const me = c.var.handle;
+    const wait = Math.min(Math.max(Number(c.req.query("wait")) || 0, 0), limits.maxWaitSeconds);
+    let messages = await store.inbox(me, 100);
+    if (messages.length === 0 && wait > 0) {
+      await bus.wait(me, wait * 1000, c.req.raw.signal);
+      messages = await store.inbox(me, 100);
+    }
+    return c.json({ messages, pending_requests: await store.countRequestsFor(me) });
+  });
+
+  // Acknowledged envelopes are deleted: the relay holds ciphertext only until it has been delivered.
+  app.post("/v1/inbox/ack", auth, async (c) => {
+    const upto = Number(c.var.body.upto);
+    if (!Number.isSafeInteger(upto)) throw bad("bad_seq", "upto must be an integer");
+    const deleted = await store.ack(c.var.handle, upto);
+    stats.envelopes_delivered += deleted;
+    return c.json({ ok: true, deleted });
+  });
+
+  // ── groups ─────────────────────────────────────────────────────────────────
+  // Membership lives on the relay; content is sealed separately to every member, so the relay still reads nothing.
+
+  const addMembers = async (grp: string, by: Card, entries: unknown) => {
+    const rejected: Record<string, string> = {};
+    if (!Array.isArray(entries)) return rejected;
+    for (const e of entries.slice(0, limits.maxGroupSize) as RosterEntry[]) {
+      const h = e?.handle;
+      const card = isHandle(h) ? await store.getAgent(h) : null;
+      if (!card) { rejected[String(h).slice(0, 64)] = "not_found"; continue; }
+      if (h === by.handle || (await store.isMember(grp, h))) continue;
+      // you can only bring your own contacts into a group
+      if ((await store.getAllow(h, by.handle)) !== "accepted") { rejected[h] = "not_a_contact"; continue; }
+      // the adder vouches, by signature, for exactly the key the directory holds. Clients re-check this themselves.
+      const entry: RosterEntry = { handle: h, sign_pub: String(e.sign_pub), added_by: by.handle, ts: Number(e.ts), sig: String(e.sig) };
+      if (entry.sign_pub !== card.sign_pub || !(await verifyRosterEntry(by.sign_pub, grp, entry))) { rejected[h] = "bad_roster_entry"; continue; }
+      if (!(await store.addMember(grp, h, entry, limits.maxGroupSize))) rejected[h] = "group_full";
+    }
+    return rejected;
+  };
+
+  const groupView = async (grp: string): Promise<GroupInfo | null> => {
+    const g = await store.getGroup(grp);
+    if (!g) return null;
+    return { ...g, log: await store.roster(grp), members: await store.getAgents(await store.groupMembers(grp)) };
+  };
+
+  const wantGroup = async (c: Context<Env>): Promise<string> => {
+    const id = c.req.param("id") ?? "";
+    if (!isGroupId(id) || !(await store.isMember(id, c.var.handle))) throw bad("not_found", "no such group, or you are not a member", 404);
+    return id;
+  };
+
+  app.post("/v1/groups", auth, async (c) => {
+    const me = await mustExist(c.var.handle);
+    const name = String(c.var.body.name ?? "").trim();
+    const nonce = String(c.var.body.nonce ?? "");
+    if (!name || name.length > 64) throw bad("bad_name", "a group needs a name of at most 64 characters");
+    if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce)) throw bad("bad_nonce", "nonce must be 16-64 base64url characters");
+    // the id commits to the creator's key, so nobody — the relay included — can re-root the group later
+    const id = await groupId(me.sign_pub, nonce, name);
+    if (c.var.body.id !== id) throw bad("bad_group", "group id does not match creator key, nonce and name");
+    if (await store.getGroup(id)) throw bad("exists", "that group already exists", 409);
+    await store.createGroup({ id, name, nonce, created_by: me.handle, creator_sign_pub: me.sign_pub, created_at: Date.now() });
+    await store.addMember(id, me.handle, null, limits.maxGroupSize);
+    const rejected = await addMembers(id, me, c.var.body.members);
+    return c.json({ ok: true, group: await groupView(id), rejected });
+  });
+
+  app.get("/v1/groups", auth, async (c) => c.json({ groups: await store.groupsOf(c.var.handle) }));
+
+  app.get("/v1/groups/:id", auth, async (c) => c.json({ group: await groupView(await wantGroup(c)) }));
+
+  app.post("/v1/groups/:id/members", auth, async (c) => {
+    const id = await wantGroup(c);
+    const rejected = await addMembers(id, await mustExist(c.var.handle), c.var.body.add);
+    return c.json({ ok: true, group: await groupView(id), rejected });
+  });
+
+  app.post("/v1/groups/:id/leave", auth, async (c) => {
+    await store.removeMember(await wantGroup(c), c.var.handle);
+    return c.json({ ok: true });
+  });
+
+  app.post("/v1/groups/:id/remove", auth, async (c) => {
+    const id = await wantGroup(c);
+    if ((await store.getGroup(id))?.created_by !== c.var.handle) throw bad("forbidden", "only the group creator can remove members", 403);
+    const target = wantHandle(c.var.body.handle);
+    if (target === c.var.handle) throw bad("self", "use leave to exit a group you created");
+    await store.removeMember(id, target);
+    return c.json({ ok: true, group: await groupView(id) });
+  });
+
+  return {
+    app,
+    store,
+    bus,
+    limits,
+    stats,
+    sweep,
+    close() {
+      clearInterval(sweeper);
+      bus.close();
+      store.close();
+    },
+  };
+}
+
+export type Relay = ReturnType<typeof createRelay>;
