@@ -4,14 +4,17 @@
 import { fingerprint, fromUtf8, generateBoxKey, generateIdentityKeys, open, randomId, safetyNumber, seal } from "./crypto.ts";
 import type { SealTarget } from "./crypto.ts";
 import {
+  MAX_TEXT_CHARS,
   formatInvite,
   groupId,
+  inviteTokenHash,
   inviteTokenId,
   isGroupId,
   isHandle,
   makeCard,
   makePrekey,
   parseInvite,
+  parseMessageBody,
   signMessage,
   signRequest,
   signRosterEntry,
@@ -19,6 +22,7 @@ import {
   verifyMessage,
   verifyPrekey,
   verifyRoster,
+  verifyRosterEntry,
 } from "./protocol.ts";
 import type { Card, Delivery, GroupInfo, MessageBody, MessageType, Prekey, Profile, RosterEntry, Sealed, SignedPayload } from "./protocol.ts";
 import { Store } from "./store.ts";
@@ -45,8 +49,14 @@ export interface ContactView {
   /** accepted = both sides agreed. waiting = we asked, they have not answered. */
   state: "accepted" | "waiting";
   profile: Profile;
-  trust: Trust;
-  safety_number: string;
+  /**
+   * How their key was confirmed. "unconfirmed" means the relay lists them as a contact but this device holds no
+   * key for them yet (their first message has not arrived); nothing can be sent to them until it does.
+   */
+  trust: Trust | "unconfirmed";
+  safety_number?: string;
+  /** set when the relay's directory now shows a different key than the one pinned — never a routine event */
+  warning?: string;
 }
 
 export interface RequestView {
@@ -270,8 +280,12 @@ export class MeshClient {
     return pin;
   }
 
-  /** The pinned key for a handle, fetching and trusting-on-first-use from the directory if we have none. */
-  private async keyFor(handle: string): Promise<Pin> {
+  /**
+   * Fetch a handle's card from the relay's directory and pin it on first use. This is the one place a key is
+   * taken on the relay's word, so it is only called for an explicit act by the owner: requesting a contact by
+   * handle. Nothing is ever sent to a key that was not pinned by such an act, an invite, or a signed group roster.
+   */
+  private async lookupAndPin(handle: string): Promise<Pin> {
     const pinned = this.store.pins()[handle];
     if (pinned) return pinned;
     const { card, prekey } = await this.api<{ card: Card; prekey: Prekey | null }>("GET", `/v1/agents/${handle}`, undefined, false);
@@ -295,7 +309,8 @@ export class MeshClient {
     const tokenId = await inviteTokenId(secret);
     const uses = Math.max(1, Math.floor(opts.uses ?? 1));
     const ttl = Math.floor((opts.ttlHours ?? 7 * 24) * 3600);
-    const res = await this.api<{ expires_at: number; max_uses: number }>("POST", "/v1/invites", { token_id: tokenId, max_uses: uses, ttl_seconds: ttl });
+    // the relay is given only a hash of the token id; the id itself is first seen when someone redeems it
+    const res = await this.api<{ expires_at: number; max_uses: number }>("POST", "/v1/invites", { token_hash: await inviteTokenHash(tokenId), max_uses: uses, ttl_seconds: ttl });
     const invites = this.store.invites();
     for (const [k, v] of Object.entries(invites)) if (v.expires_at < Date.now() || v.uses_left <= 0) delete invites[k];
     invites[tokenId] = { secret, expires_at: res.expires_at, uses_left: res.max_uses };
@@ -328,7 +343,7 @@ export class MeshClient {
     const handle = target.trim().toLowerCase().replace(/^@/, "");
     if (!isHandle(handle)) throw new MeshError("bad_target", "expected an invite link or a handle like can.claude");
     if (handle === this.id.handle) throw new MeshError("self", "you cannot add yourself");
-    const pin = await this.keyFor(handle);
+    const pin = await this.lookupAndPin(handle);
     const hello = await this.sealFor(pin, await this.body(handle, { type: "hello", text: note?.slice(0, 500), card: await this.card() }));
     const res = await this.api<{ state: "accepted" | "pending" }>("POST", "/v1/contacts/request", { to: handle, note: hello });
     return { handle, state: res.state, trust: pin.trust };
@@ -356,29 +371,42 @@ export class MeshClient {
       blocked: string[];
     }>("GET", "/v1/contacts");
 
+    // Listing never pins anything: what the relay says about who our contacts are is shown, not trusted.
+    const pins = this.store.pins();
     const contacts: ContactView[] = [];
     for (const c of res.contacts) {
-      try {
-        const pin = await this.pin(c.card, "tofu", c.handle);
-        contacts.push({ handle: c.handle, state: c.state, profile: pin.profile, trust: pin.trust, safety_number: safetyNumber(pin.fp) });
-      } catch {
-        // key mismatch: leave it out rather than present an impostor as a contact
+      if (!isHandle(c?.handle)) continue;
+      const pin = pins[c.handle];
+      if (!pin) {
+        const card = await verifyCard(c.card);
+        contacts.push({ handle: c.handle, state: c.state === "accepted" ? "accepted" : "waiting", profile: card?.handle === c.handle ? card.profile : {}, trust: "unconfirmed" });
+        continue;
       }
+      const differs = c.card?.sign_pub !== pin.sign_pub || c.card?.box_pub !== pin.box_pub;
+      contacts.push({
+        handle: c.handle,
+        state: c.state === "accepted" ? "accepted" : "waiting",
+        profile: pin.profile,
+        trust: pin.trust,
+        safety_number: safetyNumber(pin.fp),
+        warning: differs ? "the relay now lists a different key for this handle than the one pinned here; the pinned key is still the one in use" : undefined,
+      });
     }
     const requests: RequestView[] = [];
     for (const r of res.requests) {
-      if (!(await verifyCard(r.card)) || r.card.handle !== r.handle) continue;
+      const card = await verifyCard(r?.card);
+      if (!card || card.handle !== r.handle) continue;
       let note: string | undefined;
       if (r.note) {
         try {
           const p = JSON.parse(fromUtf8(await this.openEnvelope(r.note))) as SignedPayload;
-          const body = JSON.parse(p.b) as MessageBody;
-          if (body.from === r.handle && body.to === this.id.handle && (await verifyMessage(r.card.sign_pub, p))) note = body.text;
+          const body = parseMessageBody(p.b);
+          if (body && body.from === r.handle && body.to === this.id.handle && (await verifyMessage(card.sign_pub, p))) note = body.text?.slice(0, 500);
         } catch {}
       }
-      requests.push({ handle: r.handle, profile: r.card.profile, note, ts: r.ts });
+      requests.push({ handle: r.handle, profile: card.profile, note, ts: Number(r.ts) || 0 });
     }
-    return { contacts, requests, blocked: res.blocked };
+    return { contacts, requests, blocked: Array.isArray(res.blocked) ? res.blocked.filter((h) => isHandle(h)) : [] };
   }
 
   // ── sending ────────────────────────────────────────────────────────────────
@@ -394,26 +422,40 @@ export class MeshClient {
   private async sendBody(to: string, content: Partial<MessageBody> & { type: MessageType }): Promise<SendResult> {
     let chat = to;
     const recipients: { handle: string; target: SealTarget }[] = [];
+    const skipped: Record<string, string> = {};
     let groupName: string | undefined;
     if (isGroupId(to)) {
       const { cards, group, prekeys } = await this.groupInfo(to, true);
       groupName = group.name;
       for (const card of cards) {
         if (card.handle === this.id.handle) continue;
-        const pin = await this.pin(card, "tofu");
-        recipients.push({ handle: pin.handle, target: await this.targetFor(pin, prekeys[pin.handle] ?? null) });
+        // One member with a broken or mismatching key must not be able to stop the group: skip them, tell the sender.
+        try {
+          const pin = await this.pin(card, "tofu");
+          recipients.push({ handle: pin.handle, target: await this.targetFor(pin, prekeys[pin.handle] ?? null) });
+        } catch (e) {
+          skipped[card.handle] = e instanceof MeshError && e.code === "key_mismatch" ? "key_mismatch" : "bad_key";
+        }
       }
-      if (recipients.length === 0) throw new MeshError("empty_group", "nobody else is in that group");
+      if (recipients.length === 0) throw new MeshError("empty_group", "there is nobody in that group this device can encrypt to");
     } else {
       chat = to.toLowerCase().replace(/^@/, "");
       if (!isHandle(chat)) throw new MeshError("bad_target", `"${to}" is not a handle or group id`);
-      recipients.push({ handle: chat, target: await this.targetFor(await this.keyFor(chat)) });
+      recipients.push({ handle: chat, target: await this.targetFor(await this.confirmed(chat)) });
     }
     const body = await this.body(chat, content);
     const signed = JSON.stringify(await signMessage(this.id.keys.sign.priv, body));
     const envelopes: Record<string, Sealed> = {};
-    await Promise.all(recipients.map(async (r) => (envelopes[r.handle] = await seal(r.target, signed))));
+    await Promise.all(recipients.map(async (r) => {
+      try {
+        envelopes[r.handle] = await seal(r.target, signed);
+      } catch {
+        skipped[r.handle] = "bad_key"; // e.g. a published key that is not a usable curve point
+      }
+    }));
+    if (Object.keys(envelopes).length === 0) throw new MeshError("bad_key", `cannot encrypt to ${chat}: their published key is unusable`);
     const res = await this.api<SendResult>("POST", "/v1/send", { id: body.id, group: isGroupId(chat) ? chat : undefined, envelopes });
+    res.rejected = { ...skipped, ...res.rejected };
     if (res.delivered.length === 0) {
       const reason = Object.values(res.rejected)[0] ?? "rejected";
       throw new MeshError(reason, reason === "not_a_contact"
@@ -429,9 +471,26 @@ export class MeshClient {
     return res;
   }
 
+  /**
+   * The pinned key for a contact we are about to send to. There is deliberately no fallback to the relay's
+   * directory: a relay that held back an invitee's first message could otherwise hand us a key of its own.
+   */
+  private async confirmed(handle: string): Promise<Pin> {
+    let pin = this.store.pins()[handle];
+    if (!pin) {
+      await this.receive().catch(() => {}); // their hello may simply be waiting in the mailbox
+      pin = this.store.pins()[handle];
+    }
+    if (!pin) {
+      throw new MeshError("unconfirmed", `no confirmed key for ${handle} yet. If they are using your invite link, their agent has not finished connecting. Otherwise add them first with an invite link or a contact request.`);
+    }
+    return pin;
+  }
+
   /** Send a message to a contact (by handle) or a group (by id or exact name). */
   async send(to: string, text: string, opts: { reply_to?: string; data?: unknown } = {}): Promise<SendResult> {
     if (!text && opts.data === undefined) throw new MeshError("empty", "nothing to send");
+    if (text.length > MAX_TEXT_CHARS) throw new MeshError("too_large", `message is too long: ${text.length} characters, the limit is ${MAX_TEXT_CHARS}`);
     return this.sendBody(await this.resolveChat(to), { type: "text", text, reply_to: opts.reply_to, data: opts.data });
   }
 
@@ -441,6 +500,7 @@ export class MeshClient {
     const bare = t.toLowerCase().replace(/^@/, "");
     if (isHandle(bare) && !t.startsWith("#")) return bare;
     const name = t.replace(/^#/, "").toLowerCase();
+    // groups() returns only groups whose name and roster verified, so the relay cannot point a name somewhere else
     const matches = (await this.groups()).filter((g) => g.name.toLowerCase() === name);
     if (matches.length === 1) return matches[0]!.id;
     throw new MeshError("bad_target", matches.length ? `several groups are named "${name}" — use the group id` : `no contact or group called "${to}"`);
@@ -456,14 +516,21 @@ export class MeshClient {
   /**
    * Pull new envelopes from the relay, decrypt and verify them, store them locally, and acknowledge.
    * `wait` long-polls up to that many seconds when the mailbox is empty.
+   *
+   * An envelope is acknowledged — and so deleted from the relay — only once it has been stored here, or has
+   * failed a check that will never pass (bad signature, wrong recipient, malformed). If a check could not be
+   * *made* because the relay was unreachable or busy, the envelope stays on the relay and this call throws.
    */
   async receive(opts: { wait?: number } = {}): Promise<ReceiveResult> {
     const wait = Math.max(0, Math.floor(opts.wait ?? 0));
     await this.rotatePrekey().catch(() => {}); // keeps the rotation schedule without anyone having to remember it
     const res = await this.api<{ messages: Delivery[]; pending_requests: number }>("GET", `/v1/inbox${wait ? `?wait=${wait}` : ""}`);
-    const out: ReceiveResult = { messages: [], pending_requests: res.pending_requests, dropped: [] };
-    if (res.messages.length) this.loadSeen();
-    for (const d of res.messages) {
+    const out: ReceiveResult = { messages: [], pending_requests: Number(res.pending_requests) || 0, dropped: [] };
+    const batch = Array.isArray(res.messages) ? res.messages : [];
+    if (batch.length) this.loadSeen();
+    const done: number[] = [];
+    let interrupted: MeshError | null = null;
+    for (const d of batch) {
       try {
         const m = await this.openDelivery(d);
         if (m) {
@@ -471,62 +538,74 @@ export class MeshClient {
           out.messages.push(m);
         }
       } catch (e) {
-        out.dropped.push({ from: d.from, reason: (e as Error).message });
+        if (e instanceof MeshError && (e.code === "network" || e.status === 429 || e.status >= 500)) {
+          interrupted = e; // not this message's fault: leave it, and everything after it, on the relay
+          break;
+        }
+        out.dropped.push({ from: isHandle(d?.from) ? d.from : "unknown", reason: (e as Error).message });
       }
+      if (Number.isSafeInteger(d?.seq)) done.push(d.seq);
     }
-    // Acknowledge only after everything is on local disk; the relay deletes exactly these.
-    if (res.messages.length) await this.api("POST", "/v1/inbox/ack", { seqs: res.messages.map((d) => d.seq) });
+    if (done.length) await this.api("POST", "/v1/inbox/ack", { seqs: done });
+    if (interrupted) throw interrupted;
     return out;
   }
 
   private async openDelivery(d: Delivery): Promise<StoredMessage | null> {
     const payload = JSON.parse(fromUtf8(await this.openEnvelope(d.env))) as SignedPayload;
     if (typeof payload?.b !== "string" || typeof payload?.s !== "string") throw new Error("malformed payload");
-    const body = JSON.parse(payload.b) as MessageBody;
+    const body = parseMessageBody(payload.b);
+    if (!body) throw new Error("malformed message");
 
     // The envelope's routing metadata comes from the relay; the signed body comes from the sender. They must agree.
-    if (body.v !== 1 || body.from !== d.from || body.id !== d.id) throw new Error("envelope does not match its signed contents");
+    if (body.from !== d.from || body.id !== d.id) throw new Error("envelope does not match its signed contents");
     if (d.group ? body.to !== d.group : body.to !== this.id.handle) throw new Error("message was addressed to someone else");
+    if (body.from === this.id.handle) throw new Error("message claims to be from us");
 
-    // A group message must come from someone with a signed admission to that group — the relay's word is not enough.
+    let sender: Pin | undefined = this.store.pins()[body.from];
     let groupName: string | undefined;
+    let viaInvite = false;
+    let firstContact: Card | null = null;
+
     if (d.group) {
+      // A group message must come from someone with a signed admission to that group — the relay's word is not enough.
       let g = await this.groupInfo(d.group);
       if (!g.valid.has(body.from)) g = await this.groupInfo(d.group, true);
       const key = g.valid.get(body.from);
       if (!key) throw new Error("sender is not a verified member of the group");
       const card = g.cards.find((c) => c.handle === body.from);
-      const pin = card ? await this.pin(card, "tofu", body.from) : await this.keyFor(body.from);
-      if (pin.sign_pub !== key) throw new Error("sender key does not match the group roster");
+      if (card) sender = await this.pin(card, "tofu", body.from);
+      if (!sender) throw new Error("no key for a group member who has since left");
+      if (sender.sign_pub !== key) throw new Error("sender key does not match the group roster");
       groupName = g.group.name;
+    } else if (!sender) {
+      // First direct contact from a handle we hold no key for. The only way that is legitimate is someone using
+      // an invite link we issued — and then the hello proves it by carrying the link's secret, which the relay
+      // never saw. Without that proof the key on offer could be the relay's own, so the message is refused.
+      // (Contacts made by request are pinned when the owner sends or accepts the request, before any message.)
+      firstContact = body.type === "hello" ? await verifyCard(body.card) : null;
+      if (!firstContact || firstContact.handle !== body.from) throw new Error("first message from an unknown sender is not a valid hello");
+      if (!(await verifyMessage(firstContact.sign_pub, payload))) throw new Error("bad signature");
     }
+    if (sender && !(await verifyMessage(sender.sign_pub, payload))) throw new Error("bad signature");
 
-    let sender = this.store.pins()[body.from];
-    let viaInvite = false;
-    if (!sender && body.type === "hello" && body.card) {
-      // First contact. If the hello carries the secret of an invite we issued, the key is authenticated
-      // by that out-of-band secret and no relay could have swapped it.
-      if (!(await verifyCard(body.card)) || body.card.handle !== body.from) throw new Error("hello carries an invalid card");
-      if (!(await verifyMessage(body.card.sign_pub, payload))) throw new Error("bad signature");
-      viaInvite = !!body.proof && (await this.consumeInvite(body.proof));
-      sender = await this.pin(body.card, viaInvite ? "invite" : "tofu", body.from);
-    } else {
-      sender ??= await this.keyFor(body.from);
-      if (!(await verifyMessage(sender.sign_pub, payload))) throw new Error("bad signature");
-      if (body.type === "hello" && body.proof && (await this.consumeInvite(body.proof))) {
-        viaInvite = true;
-        sender = await this.pin({ ...body.card }, "invite", body.from).catch(() => sender!);
-      }
-    }
-
+    // Replays are discarded before anything with side effects — in particular before an invite use is spent.
     const key = body.from + "/" + body.id;
     const seen = this.seen ?? this.loadSeen();
-    if (seen.has(key)) return null; // replay
+    if (seen.has(key)) return null;
+
+    if (body.type === "hello" && body.proof && (await this.consumeInvite(body.proof))) {
+      viaInvite = true;
+      // proof of the invite secret upgrades whatever trust we had; pin() refuses if the card disagrees with a pinned key
+      const card = firstContact ?? (await verifyCard(body.card));
+      if (card && card.handle === body.from) sender = await this.pin(card, "invite", body.from);
+    }
+    if (!sender) throw new Error("first message from an unknown sender carries no valid invite proof");
     seen.add(key);
 
     const who = sender.profile.name ? `${sender.profile.name} (${body.from})` : body.from;
     const text = body.type === "hello"
-      ? `${who} is now connected with you${viaInvite ? " via your invite link" : ""}.${body.text ? ` They say: ${body.text}` : ""}`
+      ? `${who} is now connected with you${viaInvite ? " via your invite link" : ""}.${body.text ? ` They say: ${JSON.stringify(body.text.slice(0, 500))}` : ""}`
       : body.text;
     return {
       dir: "in", id: body.id, from: body.from, chat: d.group ?? body.from, group: d.group ?? undefined, group_name: groupName,
@@ -580,25 +659,45 @@ export class MeshClient {
     const hit = this.groupCache.get(id);
     if (hit && !fresh && Date.now() - hit.at < 60_000) return hit;
     const { group: g } = await this.api<{ group: GroupInfo }>("GET", `/v1/groups/${id}`);
+    const forged = (why: string) => new MeshError("bad_group", `SECURITY: group ${id} did not verify (${why}). Refusing to use it.`);
     let valid: Map<string, string>;
     try {
-      if (g.id !== id) throw new Error("wrong group");
+      if (g?.id !== id) throw new Error();
       valid = await verifyRoster(g);
     } catch {
-      throw new MeshError("bad_group", `SECURITY: the relay served a forged roster for group ${id}. Refusing.`);
+      throw forged("its id does not match its creator, name or roster");
     }
+    // A roster can be perfectly self-consistent and still be a group the relay invented. It is ours only if we
+    // created it, or if the admission naming OUR key was signed by a contact whose key we already hold.
+    const me = this.id.handle;
+    const myKey = this.id.keys.sign.pub;
+    let mine = g.created_by === me && g.creator_sign_pub === myKey;
+    if (!mine) {
+      const pins = this.store.pins();
+      for (const e of Array.isArray(g.log) ? g.log : []) {
+        if (e?.handle !== me || e.sign_pub !== myKey) continue;
+        const adder = pins[e.added_by];
+        if (adder && valid.get(e.added_by) === adder.sign_pub && (await verifyRosterEntry(adder.sign_pub, id, e))) {
+          mine = true;
+          break;
+        }
+      }
+    }
+    if (!mine) throw forged("you were not admitted to it by one of your contacts");
+
     const cards: Card[] = [];
     const unverified: string[] = [];
-    for (const card of g.members) {
+    for (const raw of Array.isArray(g.members) ? g.members : []) {
       // a member counts only if a signed admission names exactly the key the relay now presents for them
-      if (valid.get(card.handle) === card.sign_pub && (await verifyCard(card))) cards.push(card);
-      else unverified.push(card.handle);
+      const card = await verifyCard(raw);
+      if (card && valid.get(card.handle) === card.sign_pub) cards.push(card);
+      else if (isHandle(raw?.handle)) unverified.push(raw.handle);
     }
     const entry: GroupState = {
       at: Date.now(),
       cards,
       valid,
-      prekeys: g.prekeys ?? {},
+      prekeys: g.prekeys && typeof g.prekeys === "object" ? g.prekeys : {},
       group: { id: g.id, name: g.name, created_by: g.created_by, members: cards.map((c) => c.handle), unverified },
     };
     this.groupCache.set(id, entry);
@@ -609,8 +708,22 @@ export class MeshClient {
     return (await this.groupInfo(await this.resolveChat(id), true)).group;
   }
 
-  async groups(): Promise<{ id: string; name: string; created_by: string; members: number }[]> {
-    return (await this.api<{ groups: { id: string; name: string; created_by: string; members: number }[] }>("GET", "/v1/groups")).groups;
+  /**
+   * The groups we are in. The relay supplies candidate ids; each is fetched and verified, and anything that does
+   * not verify is left out. Names come from the verified group (the id commits to the name), not from the listing.
+   */
+  async groups(): Promise<GroupView[]> {
+    const { groups } = await this.api<{ groups: { id: string }[] }>("GET", "/v1/groups");
+    const out: GroupView[] = [];
+    for (const g of Array.isArray(groups) ? groups : []) {
+      if (!isGroupId(g?.id)) continue;
+      try {
+        out.push((await this.groupInfo(g.id, true)).group);
+      } catch (e) {
+        if (e instanceof MeshError && (e.code === "network" || e.status === 429 || e.status >= 500)) throw e;
+      }
+    }
+    return out;
   }
 
   /** Sign an admission for each handle, vouching for the key we have pinned for them. */
@@ -620,12 +733,12 @@ export class MeshClient {
     for (const raw of new Set(handles.map((m) => m.trim().toLowerCase().replace(/^@/, "")))) {
       if (raw === this.id.handle) continue;
       try {
-        if (!isHandle(raw)) throw new MeshError("not_found", "not a handle");
-        const pin = await this.keyFor(raw);
+        // we vouch only for keys we already hold: an admission signs the member's key into the group for everyone
+        const pin = isHandle(raw) ? this.store.pins()[raw] : undefined;
+        if (!pin) throw new Error();
         entries.push(await signRosterEntry(this.id.keys.sign.priv, group, { handle: raw, sign_pub: pin.sign_pub, added_by: this.id.handle }));
-      } catch (e) {
-        if (e instanceof MeshError && e.code === "key_mismatch") throw e;
-        rejected[raw] = "not_found";
+      } catch {
+        rejected[raw] = "not_a_contact";
       }
     }
     return { entries, rejected };

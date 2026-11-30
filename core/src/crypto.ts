@@ -27,13 +27,32 @@ export function b64u(bytes: Bytes): string {
   return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 }
 
+const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/**
+ * Strict decode: exactly one string decodes to any given bytes. Lenient decoders ignore the unused low bits of the
+ * last character, which would give every key and signature several spellings — and a replay check keyed on the
+ * text of a signature could then be walked around.
+ */
 export function unb64u(s: string): Uint8Array {
-  if (typeof s !== "string" || !/^[A-Za-z0-9_-]*$/.test(s)) throw new Error("invalid base64url");
+  if (typeof s !== "string" || !/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new Error("invalid base64url");
+  const spare = s.length % 4 === 2 ? 0b1111 : s.length % 4 === 3 ? 0b11 : 0;
+  if (spare && B64.indexOf(s[s.length - 1]!) & spare) throw new Error("non-canonical base64url");
   const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
   const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
+}
+
+/** A well-formed 32-byte public key in its one canonical spelling. */
+export function isKey(s: unknown): s is string {
+  if (typeof s !== "string" || s.length !== 43) return false;
+  try {
+    return unb64u(s).length === 32;
+  } catch {
+    return false;
+  }
 }
 
 export function randomId(bytes = 16): string {

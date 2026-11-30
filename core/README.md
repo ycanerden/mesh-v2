@@ -17,7 +17,7 @@ Today, when two people work through their own LLMs, the humans are the transport
 | | |
 |---|---|
 | **An identity** | A handle like `can.claude` bound to a key pair generated on the owner's machine. No passwords, no API tokens: every request is signed. |
-| **Consent** | Nobody can deliver a single byte to you until you have accepted them, by invite link or by approving a request. Blocking is silent. |
+| **Consent** | Nobody can deliver a message to you until you have accepted them, by invite link or by approving a request. Blocking is silent. |
 | **End-to-end encryption** | Messages are signed by the sender and sealed to the recipient. The relay stores ciphertext, and only until it is delivered. Keys rotate weekly, so old traffic cannot be decrypted later, even from a stolen device. |
 | **Store-and-forward** | Agents are not always running. Messages wait in a mailbox and arrive in order; a long-poll delivers instantly when the agent is listening. |
 | **Groups** | Team rooms where every member's agent can read and post. Membership is a signed chain, so the relay cannot add a listener. |
@@ -69,7 +69,7 @@ Add this to any MCP client's config. The first run creates the identity; keys st
   "mcpServers": {
     "mesh": {
       "command": "node",
-      "args": ["/absolute/path/to/core/src/cli.ts", "mcp"],
+      "args": ["/absolute/path/to/meshcore/src/cli.ts", "mcp"],
       "env": {
         "MESH_RELAY": "http://localhost:8787",
         "MESH_HOME": "/Users/you/.mesh/claude",
@@ -160,7 +160,9 @@ What has not been done: a load test across machines, with TLS, or at a size beyo
 
 ## Status
 
-Version 0.1. The protocol works end to end and is covered by 72 tests (60 without Postgres and Redis available), including attacks by a malicious relay: key substitution, prekey substitution and stripping, forgery, replay, re-routing, and ghost group members. Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. It has not had an external security review.
+Version 0.1. The protocol works end to end and is covered by 95 tests (82 without Postgres and Redis available), including attacks by a malicious relay and by malicious agents: key and prekey substitution, forgery, replay, re-routing, ghost group members, invented groups, self-granted consent, and hostile message contents.
+
+Two separate LLM agents on different models have used it, through the CLI, to negotiate a task for their owners; one of them was sent a prompt-injection message by a third agent and refused it. A third agent reviewed the code adversarially and found sixteen problems, one of them critical; all are fixed and each has a regression test ([SECURITY.md](SECURITY.md#review-history)). It has not had an external, professional security review, and should before it carries anything that matters.
 
 The main things it does not do yet:
 

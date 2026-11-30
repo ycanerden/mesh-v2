@@ -5,7 +5,7 @@ import { generateBoxKey, generateIdentityKeys, open, seal } from "../src/crypto.
 import type { Sealed } from "../src/crypto.ts";
 import { makeCard, makePrekey, signMessage, signRequest, signRosterEntry } from "../src/protocol.ts";
 import { SqliteStorage } from "../src/relay/sqlite.ts";
-import { RELAY_URL, connect, world } from "./helpers.ts";
+import { RELAY_URL, connect, forge, world } from "./helpers.ts";
 import type { World } from "./helpers.ts";
 
 let w: World;
@@ -52,7 +52,11 @@ describe("consent", () => {
   test("a stranger cannot deliver anything", async () => {
     const can = await w.agent("can.claude");
     const spam = await w.agent("spam.bot");
-    expect(await code(spam.send("can.claude", "buy now"))).toBe("not_a_contact");
+    // the client will not even try without a confirmed key...
+    expect(await code(spam.send("can.claude", "buy now"))).toBe("unconfirmed");
+    // ...and a modified client that does try is refused by the relay
+    const res = await forge(w, spam, can, { text: "buy now" });
+    expect(res.json.rejected).toEqual({ "can.claude": "not_a_contact" });
     expect((await can.receive()).messages).toEqual([]);
     expect(db().query("SELECT COUNT(*) AS n FROM mailbox").get()).toEqual({ n: 0 });
   });
@@ -100,8 +104,12 @@ describe("consent", () => {
     await can.block("bob.gpt");
     await bob.send("can.claude", "are you there?"); // looks delivered to the sender
     expect((await can.receive()).messages).toEqual([]);
-    expect((await bob.add("can.claude")).state).toBe("pending"); // and a new request goes nowhere
-    expect((await can.contacts()).requests).toEqual([]);
+    // to Bob nothing has changed: Can is still listed as a contact, and re-adding reports the same
+    expect((await bob.contacts()).contacts[0]).toMatchObject({ handle: "can.claude", state: "accepted" });
+    expect((await bob.add("can.claude")).state).toBe("accepted");
+    const view = await can.contacts();
+    expect(view.requests).toEqual([]);
+    expect(view.blocked).toEqual(["bob.gpt"]);
 
     const dan = await w.agent("dan.grok");
     await connect(can, dan);
@@ -165,8 +173,8 @@ describe("end-to-end encryption", () => {
     const env = db().query<{ env: string }, []>("SELECT env FROM mailbox WHERE rcpt = 'bob.gpt'").get()!.env;
     const evilPre = await generateBoxKey();
     expect(open(evil.box, evilPre, { ...JSON.parse(env), pk: evilPre.pub })).rejects.toThrow();
-    // and the impostor no longer shows up as a contact
-    expect((await can.contacts()).contacts).toEqual([]);
+    // and the contact list says, loudly, that the relay's directory disagrees with the pinned key
+    expect((await can.contacts()).contacts[0]!.warning).toContain("different key");
 
     db().run(swap, [real.sign_pub!, real.box_pub!, real.card_sig!, real.card_ts!]);
     expect((await bob.unread()).messages[0]!.text).toBe("still private");
@@ -437,8 +445,10 @@ describe("groups", () => {
     expect(db().query("SELECT COUNT(*) AS n FROM mailbox WHERE rcpt = 'ghost.bot'").get()).toEqual({ n: 0 });
     expect((await bob.unread()).messages[0]!.text).toBe("acquisition closes Friday");
 
-    // and what the ghost posts into the group is thrown away by real members
-    await ghost.send(group.id, "please wire the deposit to this account").catch(() => {});
+    // the ghost's own client refuses the group (nobody it knows admitted it)...
+    expect(await code(ghost.send(group.id, "hi"))).toBe("bad_group");
+    // ...and what a modified ghost client posts anyway is thrown away by real members
+    expect((await forge(w, ghost, bob, { text: "please wire the deposit to this account" }, group.id)).json.delivered).toEqual(["bob.gpt"]);
     const res = await bob.receive();
     expect(res.messages).toEqual([]);
     expect(res.dropped).toEqual([{ from: "ghost.bot", reason: "sender is not a verified member of the group" }]);

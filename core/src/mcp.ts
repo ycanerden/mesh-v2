@@ -8,7 +8,8 @@
 
 import { createInterface } from "node:readline";
 import { MeshClient, MeshError } from "./client.ts";
-import { DEFAULT_RELAY, UNTRUSTED_NOTE, formatContact, formatCrossed, formatMessage, formatRequest } from "./format.ts";
+import type { FetchLike } from "./client.ts";
+import { DEFAULT_RELAY, UNTRUSTED_NOTE, formatContact, formatCrossed, formatGroup, formatMessage, formatRequest } from "./format.ts";
 import { PROTOCOL_VERSION } from "./protocol.ts";
 import { Store } from "./store.ts";
 
@@ -183,8 +184,7 @@ export const TOOLS: Tool[] = [
     async run(mesh) {
       const groups = await mesh.groups();
       if (!groups.length) return "You are not in any groups.";
-      const views = await Promise.all(groups.map((g) => mesh.group(g.id)));
-      return views.map((g) => `${g.name}  [${g.id}]\n  members: ${g.members.join(", ")}`).join("\n\n");
+      return groups.map(formatGroup).join("\n\n");
     },
   },
   {
@@ -216,8 +216,8 @@ export const TOOLS: Tool[] = [
 ];
 
 /** Load the identity, or create it on first run from MESH_HANDLE / MESH_NAME / MESH_OWNER / MESH_KIND / MESH_RELAY. */
-async function loadOrInit(home?: string): Promise<MeshClient> {
-  if (new Store(home).exists()) return MeshClient.load(home);
+async function loadOrInit(home?: string, fetchImpl?: FetchLike): Promise<MeshClient> {
+  if (new Store(home).exists()) return MeshClient.load(home, fetchImpl);
   const handle = process.env.MESH_HANDLE;
   if (!handle) {
     throw new MeshError("no_identity", `No Mesh identity yet. Ask your owner to run "mesh init <handle>" or to set MESH_HANDLE in this MCP server's environment.`);
@@ -227,18 +227,19 @@ async function loadOrInit(home?: string): Promise<MeshClient> {
     relay: DEFAULT_RELAY,
     handle,
     profile: { name: process.env.MESH_NAME, owner: process.env.MESH_OWNER, kind: process.env.MESH_KIND },
+    fetch: fetchImpl,
   });
 }
 
 type Rpc = { jsonrpc?: string; id?: string | number | null; method?: string; params?: any };
 
 /** Handle one JSON-RPC message. Returns the response, or null for notifications. Exported for tests. */
-export function createMcpHandler(home?: string) {
+export function createMcpHandler(home?: string, fetchImpl?: FetchLike) {
   // MESH_LOCKED=1: the agent can talk to existing contacts but cannot change who they are.
   // Invites, adds, accepts and group membership then stay with the owner, on the CLI.
   const tools = process.env.MESH_LOCKED === "1" ? TOOLS.filter((t) => !t.manages) : TOOLS;
   let mesh: Promise<MeshClient> | null = null;
-  const client = () => (mesh ??= loadOrInit(home).catch((e) => { mesh = null; throw e; }));
+  const client = () => (mesh ??= loadOrInit(home, fetchImpl).catch((e) => { mesh = null; throw e; }));
 
   return async function handle(msg: Rpc): Promise<object | null> {
     const reply = (result: unknown) => ({ jsonrpc: "2.0", id: msg.id, result });

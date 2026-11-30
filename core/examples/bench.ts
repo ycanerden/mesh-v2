@@ -13,7 +13,7 @@ const AGENTS = Number(process.argv[2] ?? 200);
 const MESSAGES = Number(process.argv[3] ?? 20_000);
 // Set DATABASE_URL to benchmark the Postgres storage instead of SQLite.
 const storage = process.env.DATABASE_URL ? await (await import("../src/relay/postgres.ts")).PostgresStorage.connect(process.env.DATABASE_URL, { max: 16 }) : undefined;
-const relay = createRelay({ storage, limits: { registrationsPerHour: 0, sendsPerMinute: 0, envelopesPerMinute: 0, requestsPerMinute: 0, maxMailbox: 1e9 } });
+const relay = createRelay({ storage, limits: { requestsPerMinutePerIp: 0, registrationsPerHour: 0, sendsPerMinute: 0, envelopesPerMinute: 0, requestsPerMinute: 0, maxMailbox: 1e9 } });
 const call = (req: Request) => relay.app.fetch(req) as Promise<Response>;
 const rate = (n: number, ms: number) => `${Math.round((n / ms) * 1000).toLocaleString()}/s`;
 

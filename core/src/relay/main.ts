@@ -39,7 +39,8 @@ if (process.env.REDIS_URL) {
 const relay = createRelay(opts);
 
 // idleTimeout must exceed the longest long-poll (25s), or Bun cuts waiting inboxes off at its 10s default.
-const server = Bun.serve({ port, fetch: relay.app.fetch, idleTimeout: 60 });
+// maxRequestBodySize is enforced by the server while reading, before any handler runs.
+const server = Bun.serve({ port, fetch: relay.app.fetch, idleTimeout: 60, maxRequestBodySize: 8 * 1024 * 1024 });
 const mode = `${process.env.DATABASE_URL ? "postgres" : "sqlite"}${process.env.REDIS_URL ? " + redis" : ""}`;
 console.log(`mesh relay listening on http://localhost:${server.port} (${mode})`);
 

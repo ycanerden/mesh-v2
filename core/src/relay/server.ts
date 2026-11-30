@@ -18,6 +18,7 @@ import {
   PROTOCOL_VERSION,
   cleanProfile,
   groupId,
+  inviteTokenHash,
   isGroupId,
   isHandle,
   parseAuth,
@@ -43,6 +44,8 @@ export interface RelayLimits {
   requestsPerMinute: number;
   /** unauthenticated directory lookups per IP per minute */
   lookupsPerMinute: number;
+  /** requests of any kind per IP per minute, counted before anything is read or verified */
+  requestsPerMinutePerIp: number;
   /** undelivered envelopes held per recipient */
   maxMailbox: number;
   /** days an undelivered envelope is kept */
@@ -62,6 +65,7 @@ export const DEFAULT_LIMITS: RelayLimits = {
   envelopesPerMinute: 3000,
   requestsPerMinute: 1200,
   lookupsPerMinute: 300,
+  requestsPerMinutePerIp: 6000,
   maxMailbox: 5000,
   mailboxTtlDays: 30,
   maxGroupSize: 256,
@@ -126,6 +130,10 @@ export function createRelay(opts: RelayOptions = {}) {
 
   app.use("*", async (c, next) => {
     stats.requests++;
+    // Before any body is read or signature checked: unauthenticated traffic must not be free.
+    if (c.req.path !== "/health" && !(await hit("ip:" + clientIp(c), limits.requestsPerMinutePerIp, 60_000))) {
+      throw bad("rate_limited", "too many requests from this address", 429);
+    }
     await next();
     c.header("X-Content-Type-Options", "nosniff");
     c.header("Cache-Control", "no-store");
@@ -134,7 +142,8 @@ export function createRelay(opts: RelayOptions = {}) {
   // Per-IP limits need the real client address. Behind a proxy that is X-Forwarded-For; trusting that header
   // when directly exposed would let anyone pick their own rate-limit bucket.
   const clientIp = (c: Context<Env>): string => {
-    if (opts.trustProxy) return c.req.header("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
+    // The LAST entry is the one our own proxy appended. Earlier entries are whatever the client chose to send.
+    if (opts.trustProxy) return c.req.header("x-forwarded-for")?.split(",").at(-1)?.trim() || "unknown";
     try {
       return getConnInfo(c).remote.address ?? "local";
     } catch {
@@ -253,12 +262,12 @@ export function createRelay(opts: RelayOptions = {}) {
   // ── contacts & consent ─────────────────────────────────────────────────────
 
   app.post("/v1/invites", auth, async (c) => {
-    const { token_id, max_uses, ttl_seconds } = c.var.body;
-    if (typeof token_id !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(token_id)) throw bad("bad_token", "token_id must be 16 bytes, base64url");
+    const { token_hash, max_uses, ttl_seconds } = c.var.body;
+    if (typeof token_hash !== "string" || !/^[A-Za-z0-9_-]{22}$/.test(token_hash)) throw bad("bad_token", "token_hash must be 16 bytes, base64url");
     const uses = Math.min(Math.max(Math.floor(Number(max_uses)) || 1, 1), 1000);
     const ttl = Math.min(Math.max(Math.floor(Number(ttl_seconds)) || 7 * 86400, 60), 90 * 86400);
     const expiresAt = Date.now() + ttl * 1000;
-    await store.putInvite(token_id, c.var.handle, uses, expiresAt);
+    if (!(await store.putInvite(token_hash, c.var.handle, uses, expiresAt))) throw bad("bad_token", "that token is not yours to set", 409);
     return c.json({ ok: true, max_uses: uses, expires_at: expiresAt });
   });
 
@@ -269,7 +278,11 @@ export function createRelay(opts: RelayOptions = {}) {
     // one answer for every failure, so a token cannot be probed
     const fail = bad("invite_invalid", "invite is invalid, expired, or already used", 403);
     const card = await store.getAgent(inviter);
-    if (!card || !(await store.redeemInvite(String(c.var.body.token_id ?? ""), inviter, me, Date.now()))) throw fail;
+    if (!card) throw fail;
+    // Already connected: nothing to spend. This lets an invitee whose first hello was lost run the link again.
+    if ((await store.getAllow(inviter, me)) === "accepted" && (await store.getAllow(me, inviter)) === "accepted") return c.json({ ok: true, card });
+    const tokenId = String(c.var.body.token_id ?? "");
+    if (!/^[A-Za-z0-9_-]{22}$/.test(tokenId) || !(await store.redeemInvite(await inviteTokenHash(tokenId), inviter, me, Date.now()))) throw fail;
     return c.json({ ok: true, card });
   });
 
@@ -281,20 +294,28 @@ export function createRelay(opts: RelayOptions = {}) {
     const note = c.var.body.note ? JSON.stringify(c.var.body.note) : null;
     if (note && note.length > 8192) throw bad("too_large", "note is too large");
 
+    // Throughout: the caller may only ever move ITS OWN row to "accepted". The other side's row changes to
+    // "accepted" solely through the other side's own signed request. (Getting this wrong once let an agent
+    // approve its own contact request.)
     const theirs = await store.getAllow(to, me);
-    if (theirs === "blocked") return c.json({ ok: true, state: "pending" }); // a block is never revealed
-    if (theirs === "accepted" || (await store.getAllow(me, to)) === "pending") {
-      // they already accepted us, or they asked first: this completes the handshake
+    const mine = await store.getAllow(me, to);
+    if (theirs === "blocked" || theirs === "refused") {
+      // A block is never revealed: the caller sees exactly what it would see from someone who has not answered
+      // (refused) or from a contact who simply stays quiet (blocked).
       await store.setAllow(me, to, "accepted");
-      await store.setAllow(to, me, "accepted");
+      return c.json({ ok: true, state: theirs === "blocked" ? "accepted" : "pending" });
+    }
+    if (theirs === "accepted") {
+      // they accepted us earlier, or they asked first and are waiting on us: our consent completes it
+      await store.setAllow(me, to, "accepted");
       bus.publish(to);
       return c.json({ ok: true, state: "accepted" });
     }
     if (theirs !== "pending" && (await store.countRequestsBy(me)) >= limits.maxPendingRequests) {
       throw bad("rate_limited", "too many unanswered contact requests — wait for some to be answered", 429);
     }
-    await store.setAllow(me, to, "accepted");
-    await store.setAllow(to, me, "pending", note);
+    if (mine !== "accepted") await store.setAllow(me, to, "accepted");
+    await store.setAllow(to, me, "pending", note); // theirs is unset or already pending here; never an existing decision
     bus.publish(to);
     return c.json({ ok: true, state: "pending" });
   });
@@ -303,14 +324,18 @@ export function createRelay(opts: RelayOptions = {}) {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
     const st = await store.getAllow(me, peer);
+    // Only a request that PEER actually sent can be accepted. Our row being "accepted" already means there is
+    // nothing to do — in particular it must not be taken as licence to write PEER's row.
     if (st !== "pending" && st !== "accepted") throw bad("no_request", `no contact request from ${peer}`, 404);
-    await store.setAllow(me, peer, "accepted");
-    await store.setAllow(peer, me, "accepted");
+    if (st === "pending") await store.setAllow(me, peer, "accepted");
     return c.json({ ok: true, card: await mustExist(peer) });
   });
 
   app.post("/v1/contacts/block", auth, async (c) => {
-    await store.setAllow(c.var.handle, wantHandle(c.var.body.handle), "blocked");
+    const me = c.var.handle;
+    const peer = wantHandle(c.var.body.handle);
+    const prev = await store.getAllow(me, peer);
+    await store.setAllow(me, peer, prev === "accepted" || prev === "blocked" ? "blocked" : "refused");
     return c.json({ ok: true });
   });
 
@@ -318,7 +343,9 @@ export function createRelay(opts: RelayOptions = {}) {
     const me = c.var.handle;
     const peer = wantHandle(c.var.body.handle);
     await store.deleteAllow(me, peer);
-    if ((await store.getAllow(peer, me)) !== "blocked") await store.deleteAllow(peer, me);
+    // removing withdraws our side; it also withdraws what the peer had granted or was still deciding, but never a block
+    const theirs = await store.getAllow(peer, me);
+    if (theirs === "accepted" || theirs === "pending") await store.deleteAllow(peer, me);
     return c.json({ ok: true });
   });
 
@@ -332,9 +359,13 @@ export function createRelay(opts: RelayOptions = {}) {
     for (const r of rows) {
       const card = cards.get(r.peer);
       if (!card) continue;
-      if (r.state === "blocked") blocked.push(r.peer);
+      if (r.state === "blocked" || r.state === "refused") blocked.push(r.peer);
       else if (r.state === "pending") requests.push({ handle: r.peer, card, note: r.note ? JSON.parse(r.note) : null, ts: r.created_at });
-      else contacts.push({ handle: r.peer, card, state: (await store.getAllow(r.peer, me)) === "accepted" ? "accepted" : "waiting", ts: r.created_at });
+      else {
+        // someone who blocked us after accepting still shows as a contact: the block is not ours to see
+        const theirs = await store.getAllow(r.peer, me);
+        contacts.push({ handle: r.peer, card, state: theirs === "accepted" || theirs === "blocked" ? "accepted" : "waiting", ts: r.created_at });
+      }
     }
     return c.json({ contacts, requests, blocked });
   });
@@ -372,8 +403,10 @@ export function createRelay(opts: RelayOptions = {}) {
       const json = JSON.stringify({ v: 1, epk: env.epk, pk: env.pk, n: env.n, ct: env.ct });
       if (json.length > limits.maxEnvelopeBytes) { rejected[rcpt] = "too_large"; continue; }
       const st = allow.get(rcpt);
-      if (st === "blocked") { delivered.push(rcpt); continue; } // dropped silently: a block is never revealed
-      if (members ? !members.has(rcpt) : st !== "accepted") { rejected[rcpt] = members ? "not_a_member" : "not_a_contact"; continue; }
+      if (members ? !members.has(rcpt) : st !== "accepted" && st !== "blocked") { rejected[rcpt] = members ? "not_a_member" : "not_a_contact"; continue; }
+      // Dropped silently, so a block is never revealed: a blocked contact sees "delivered", like any message that
+      // goes unanswered; someone refused before ever being accepted got "not_a_contact" above, like any stranger.
+      if (st === "blocked" || st === "refused") { delivered.push(rcpt); continue; }
       queue.push({ rcpt, sender: me, id, group: grp, env: json, ts: now });
     }
     const full = await store.enqueue(queue, limits.maxMailbox);
@@ -444,7 +477,7 @@ export function createRelay(opts: RelayOptions = {}) {
     const me = await mustExist(c.var.handle);
     const name = String(c.var.body.name ?? "").trim();
     const nonce = String(c.var.body.nonce ?? "");
-    if (!name || name.length > 64) throw bad("bad_name", "a group needs a name of at most 64 characters");
+    if (!name || name.length > 64 || /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(name)) throw bad("bad_name", "a group needs a one-line name of at most 64 characters");
     if (!/^[A-Za-z0-9_-]{16,64}$/.test(nonce)) throw bad("bad_nonce", "nonce must be 16-64 base64url characters");
     // the id commits to the creator's key, so nobody — the relay included — can re-root the group later
     const id = await groupId(me.sign_pub, nonce, name);

@@ -76,7 +76,7 @@ describe("CLI on Node, over a real socket", () => {
 
   test("strangers are refused with a message an agent can act on", async () => {
     await mesh("eve", "init", "eve.bot");
-    expect(mesh("eve", "send", "can.claude", "hello")).rejects.toThrow("has not accepted you as a contact yet");
+    expect(mesh("eve", "send", "can.claude", "hello")).rejects.toThrow("no confirmed key for can.claude yet");
   }, 15_000);
 });
 
@@ -121,7 +121,7 @@ describe("MCP server, driven by the official SDK client", () => {
       // errors come back as tool errors the model can read, not protocol failures
       const err = await dan.call("mesh_send", { to: "nobody.here", text: "hi" });
       expect(err.isError).toBe(true);
-      expect(err.text).toContain("no agent named nobody.here");
+      expect(err.text).toContain("no confirmed key for nobody.here yet");
     } finally {
       await dan.close();
       await can.close();

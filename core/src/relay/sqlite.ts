@@ -112,7 +112,12 @@ export class SqliteStorage implements Storage {
       listAllow: db.query<AllowRow, [string]>("SELECT peer, state, note, created_at FROM allow WHERE owner = ? ORDER BY created_at, peer"),
       requestsFor: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM allow WHERE owner = ? AND state = 'pending'"),
       requestsBy: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM allow WHERE peer = ? AND state = 'pending'"),
-      putInvite: db.query("INSERT OR REPLACE INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (?, ?, ?, 0, ?)"),
+      putInvite: db.query(
+        `INSERT INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT(token_id) DO UPDATE SET max_uses = excluded.max_uses, uses = 0, expires_at = excluded.expires_at
+         WHERE invites.handle = excluded.handle`,
+      ),
+      logCount: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM group_log WHERE grp = ?"),
       invite: db.query<{ handle: string; max_uses: number; uses: number; expires_at: number }, [string]>("SELECT * FROM invites WHERE token_id = ?"),
       useInvite: db.query("UPDATE invites SET uses = uses + 1 WHERE token_id = ?"),
       mailboxSize: db.query<{ n: number }, [string]>("SELECT COUNT(*) AS n FROM mailbox WHERE rcpt = ?"),
@@ -201,15 +206,16 @@ export class SqliteStorage implements Storage {
     return this.q.requestsBy.get(peer)!.n;
   }
 
-  async putInvite(tokenId: string, handle: string, maxUses: number, expiresAt: number) {
-    this.q.putInvite.run(tokenId, handle, maxUses, expiresAt);
+  async putInvite(tokenHash: string, handle: string, maxUses: number, expiresAt: number) {
+    return this.q.putInvite.run(tokenHash, handle, maxUses, expiresAt).changes > 0;
   }
 
   async redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number) {
     return this.db.transaction(() => {
       const inv = this.q.invite.get(tokenId);
       if (!inv || inv.handle !== inviter || inv.expires_at < now || inv.uses >= inv.max_uses) return false;
-      if (this.q.allow.get(inviter, redeemer)?.state === "blocked") return false;
+      const theirs = this.q.allow.get(inviter, redeemer)?.state;
+      if (theirs === "blocked" || theirs === "refused") return false;
       this.q.useInvite.run(tokenId);
       this.q.setAllow.run(inviter, redeemer, "accepted", null, now);
       this.q.setAllow.run(redeemer, inviter, "accepted", null, now);
@@ -272,6 +278,7 @@ export class SqliteStorage implements Storage {
     return this.db.transaction(() => {
       if (this.q.isMember.get(id, handle)) return true;
       if (this.q.memberCount.get(id)!.n >= maxSize) return false;
+      if (entry && this.q.logCount.get(id)!.n >= maxSize * 2) return false;
       this.q.addMember.run(id, handle, Date.now());
       if (entry) this.q.logEntry.run(id, entry.handle, entry.sign_pub, entry.added_by, entry.ts, entry.sig);
       return true;

@@ -12,8 +12,18 @@
 
 import type { Card, Delivery, Prekey, RosterEntry } from "../protocol.ts";
 
-/** allow(owner, peer): does OWNER accept messages from PEER? */
-export type AllowState = "accepted" | "pending" | "blocked";
+/**
+ * allow(owner, peer): does OWNER accept messages from PEER?
+ *
+ *   accepted   yes
+ *   pending    PEER asked; OWNER has not decided
+ *   blocked    OWNER blocked a PEER it had accepted. PEER's messages are dropped but look delivered.
+ *   refused    OWNER blocked a PEER it had never accepted. To PEER this looks exactly like an unanswered request.
+ *
+ * The rule that keeps consent sound: a row only ever becomes "accepted" through OWNER's own signed request.
+ * Nothing PEER does can move it there.
+ */
+export type AllowState = "accepted" | "pending" | "blocked" | "refused";
 
 export interface AllowRow {
   peer: string;
@@ -66,9 +76,10 @@ export interface Storage {
   countRequestsBy(peer: string): Promise<number>;
 
   // invites
-  putInvite(tokenId: string, handle: string, maxUses: number, expiresAt: number): Promise<void>;
+  /** Store an invite under the hash of its token id. false if that hash already belongs to another agent. */
+  putInvite(tokenHash: string, handle: string, maxUses: number, expiresAt: number): Promise<boolean>;
   /** Atomically: check the invite is live and the redeemer is not blocked, count the use, connect both sides. */
-  redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number): Promise<boolean>;
+  redeemInvite(tokenHash: string, inviter: string, redeemer: string, now: number): Promise<boolean>;
 
   // mailbox
   /** Queue envelopes. Idempotent on (rcpt, sender, id). Returns the recipients whose mailbox was full. */
@@ -86,7 +97,11 @@ export interface Storage {
   /** current members */
   groupMembers(id: string): Promise<string[]>;
   isMember(id: string, handle: string): Promise<boolean>;
-  /** Admit a member and append their signed roster entry (null for the creator). false if the group is at `maxSize`. */
+  /**
+   * Admit a member and append their signed roster entry (null for the creator). false if the group is at `maxSize`,
+   * or its admission log has reached 2 x `maxSize` entries — the log is downloaded and verified by every member,
+   * so it must not be growable without bound by cycling members in and out.
+   */
   addMember(id: string, handle: string, entry: RosterEntry | null, maxSize: number): Promise<boolean>;
   /** The append-only admission log, oldest first. Entries outlive membership so later chains stay verifiable. */
   roster(id: string): Promise<RosterEntry[]>;

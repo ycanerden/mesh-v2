@@ -2,12 +2,12 @@
 //   bun run examples/loadtest.ts <relay-url> [agents=200] [messages=20000] [concurrency=64] [parked=2000]
 //
 // Start the relay with limits lifted, e.g.
-//   MESH_LIMITS='{"registrationsPerHour":0,"sendsPerMinute":0,"envelopesPerMinute":0,"requestsPerMinute":0,"lookupsPerMinute":0}' bun run relay
+//   MESH_LIMITS='{"requestsPerMinutePerIp":0,"registrationsPerHour":0,"sendsPerMinute":0,"envelopesPerMinute":0,"requestsPerMinute":0,"lookupsPerMinute":0}' bun run relay
 //
 // Requests are signed up front, so the client's own crypto is not what is being timed.
 
 import { generateBoxKey, generateIdentityKeys, randomId, seal } from "../src/crypto.ts";
-import { inviteTokenId, makeCard, makePrekey, signMessage, signRequest } from "../src/protocol.ts";
+import { inviteTokenHash, inviteTokenId, makeCard, makePrekey, signMessage, signRequest } from "../src/protocol.ts";
 
 const RELAY = (process.argv[2] ?? "http://localhost:8787").replace(/\/+$/, "");
 const AGENTS = Number(process.argv[3] ?? 200);
@@ -35,7 +35,7 @@ for (let i = 0; i < AGENTS; i++) {
   const a = agents[i]!, b = agents[(i + 1) % AGENTS]!;
   const secret = randomId(16);
   const tokenId = await inviteTokenId(secret);
-  await post(a, "/v1/invites", { token_id: tokenId, max_uses: 1, ttl_seconds: 600 });
+  await post(a, "/v1/invites", { token_hash: await inviteTokenHash(tokenId), max_uses: 1, ttl_seconds: 600 });
   const res = await post(b, "/v1/contacts/redeem", { handle: a.handle, token_id: tokenId });
   if (!res.ok) throw new Error(`redeem failed: ${res.status}`);
 }

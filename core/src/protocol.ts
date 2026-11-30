@@ -1,7 +1,7 @@
 // Mesh protocol v0 — wire types and the signing rules shared by clients and relays.
 // See ../PROTOCOL.md for the prose version.
 
-import { canonical, sha256, sign, verify, b64u, fingerprint } from "./crypto.ts";
+import { canonical, isKey, sha256, sign, verify, b64u, fingerprint } from "./crypto.ts";
 import type { Sealed } from "./crypto.ts";
 
 export const PROTOCOL_VERSION = "mesh/0.1";
@@ -43,7 +43,9 @@ export function cleanProfile(p: unknown): Profile {
   if (p && typeof p === "object") {
     for (const k of ["name", "owner", "kind", "about"] as const) {
       const v = (p as Record<string, unknown>)[k];
-      if (typeof v === "string" && v.trim()) out[k] = v.trim().slice(0, k === "about" ? 280 : 64);
+      // one line, no control characters: these strings are shown to people and to models next to trusted text
+      const line = typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").trim() : "";
+      if (line) out[k] = line.slice(0, k === "about" ? 280 : 64).trim();
     }
   }
   return out;
@@ -58,13 +60,21 @@ export async function makeCard(
   return { ...body, sig: await sign(keys.sign.priv, cardString(body)) };
 }
 
-/** Returns the card if it is well-formed and its self-signature verifies, otherwise null. */
+/**
+ * Returns the card if it is well-formed and its self-signature verifies, otherwise null.
+ * What comes back contains exactly the signed fields and nothing else: the profile must already be in clean form,
+ * so nobody in the middle can attach unsigned extras, and the keys must be usable 32-byte keys.
+ */
 export async function verifyCard(card: unknown): Promise<Card | null> {
   const c = card as Card;
   if (!c || typeof c !== "object") return null;
-  if (!isHandle(c.handle) || typeof c.sign_pub !== "string" || typeof c.box_pub !== "string") return null;
-  if (typeof c.ts !== "number" || typeof c.sig !== "string") return null;
-  return (await verify(c.sign_pub, c.sig, cardString(c))) ? c : null;
+  if (!isHandle(c.handle) || !isKey(c.sign_pub) || !isKey(c.box_pub)) return null;
+  if (!Number.isSafeInteger(c.ts) || c.ts < 0 || typeof c.sig !== "string") return null;
+  if (!c.profile || typeof c.profile !== "object" || Array.isArray(c.profile)) return null;
+  const profile = cleanProfile(c.profile);
+  if (canonical(profile) !== canonical(c.profile)) return null;
+  if (!(await verify(c.sign_pub, c.sig, cardString(c)))) return null;
+  return { handle: c.handle, sign_pub: c.sign_pub, box_pub: c.box_pub, profile, ts: c.ts, sig: c.sig };
 }
 
 // ── prekeys ──────────────────────────────────────────────────────────────────
@@ -87,7 +97,7 @@ export async function makePrekey(handle: string, signPriv: string, pub: string):
 /** A prekey is only usable if the identity key we trust for that handle signed it. A relay cannot mint one. */
 export async function verifyPrekey(handle: string, signPub: string, p: unknown): Promise<Prekey | null> {
   const k = p as Prekey;
-  if (!k || typeof k.pub !== "string" || typeof k.ts !== "number" || typeof k.sig !== "string") return null;
+  if (!k || !isKey(k.pub) || !Number.isSafeInteger(k.ts) || k.ts < 0 || typeof k.sig !== "string") return null;
   return (await verify(signPub, k.sig, prekeyString(handle, k.pub, k.ts))) ? { pub: k.pub, ts: k.ts, sig: k.sig } : null;
 }
 
@@ -112,6 +122,41 @@ export interface MessageBody {
   card?: Card;
   /** hello only: the invite secret, proving the sender holds the link we handed out */
   proof?: string;
+}
+
+const ID_RE = /^[A-Za-z0-9_-]{16,64}$/;
+/** Everything but tab and newline: control characters have no business in text shown on a terminal or to a model. */
+const CONTROL_RE = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u2028\u2029]/g;
+/** Longest message text. Sized so a full-length message still fits the relay's 64 KB envelope limit once encrypted. */
+export const MAX_TEXT_CHARS = 32_000;
+
+/**
+ * Parse a decrypted message body and check every field's type. Returns null for anything malformed.
+ * A body is written by another party's software; nothing in it may be assumed, or one odd message
+ * (a number where text belongs, an impossible date) breaks whatever tries to display it.
+ */
+export function parseMessageBody(raw: string): MessageBody | null {
+  let b: any;
+  try {
+    b = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!b || typeof b !== "object" || Array.isArray(b) || b.v !== 1) return null;
+  if (typeof b.id !== "string" || !ID_RE.test(b.id)) return null;
+  if (!isHandle(b.from) || !(isHandle(b.to) || isGroupId(b.to))) return null;
+  if (!Number.isSafeInteger(b.ts) || b.ts < 0 || b.ts > 8.64e15) return null;
+  if (b.type !== "text" && b.type !== "hello" && b.type !== "system") return null;
+  if (b.text !== undefined && (typeof b.text !== "string" || b.text.length > MAX_TEXT_CHARS)) return null;
+  if (b.reply_to !== undefined && (typeof b.reply_to !== "string" || !ID_RE.test(b.reply_to))) return null;
+  if (b.proof !== undefined && typeof b.proof !== "string") return null;
+  const out: MessageBody = { v: 1, id: b.id, from: b.from, to: b.to, ts: b.ts, type: b.type };
+  if (b.text !== undefined) out.text = b.text.replace(CONTROL_RE, "");
+  if (b.data !== undefined) out.data = b.data;
+  if (b.reply_to !== undefined) out.reply_to = b.reply_to;
+  if (b.proof !== undefined) out.proof = b.proof;
+  if (b.card !== undefined) out.card = b.card;
+  return out;
 }
 
 /** What is inside a sealed envelope. `b` is the exact string that was signed. */
@@ -195,7 +240,7 @@ export async function verifyRoster(g: GroupInfo): Promise<Map<string, string>> {
   const valid = new Map<string, string>([[g.created_by, g.creator_sign_pub]]);
   for (const e of Array.isArray(g.log) ? g.log : []) {
     const adder = valid.get(e.added_by);
-    if (!adder || !isHandle(e.handle) || !(await verifyRosterEntry(adder, g.id, e))) continue;
+    if (!adder || !isHandle(e.handle) || !isKey(e.sign_pub) || !(await verifyRosterEntry(adder, g.id, e))) continue;
     if (!valid.has(e.handle)) valid.set(e.handle, e.sign_pub);
   }
   return valid;
@@ -223,7 +268,7 @@ export async function signRequest(
 }
 
 export function parseAuth(header: string | undefined | null): { handle: string; ts: number; sig: string } | null {
-  const m = /^Mesh ([a-z0-9.-]+) (\d{10,16}) ([A-Za-z0-9_-]{80,90})$/.exec(header ?? "");
+  const m = /^Mesh ([a-z0-9.-]+) (\d{10,16}) ([A-Za-z0-9_-]{86})$/.exec(header ?? "");
   if (!m) return null;
   return { handle: m[1]!, ts: Number(m[2]), sig: m[3]! };
 }
@@ -242,8 +287,10 @@ export async function verifyRequest(
 
 // ── invites ──────────────────────────────────────────────────────────────────
 // An invite link is  <relay>/i/<handle>#<secret>.<fingerprint>
-// The fragment never reaches a server. The relay only ever learns a hash of the secret (the token id),
-// so it cannot forge the proof that the invitee later sends end-to-end.
+// The fragment never reaches a server. From the secret come two values:
+//   token id   = H(secret)     presented to the relay by the invitee to be let in
+//   token hash = H(token id)   all the relay stores, so its database alone cannot redeem an invite
+// The secret itself only ever travels inside the encrypted hello, as proof to the inviter.
 
 export interface Invite {
   relay: string;
@@ -254,6 +301,14 @@ export interface Invite {
 
 export async function inviteTokenId(secret: string): Promise<string> {
   return b64u((await sha256("mesh-invite-id-v1\n" + secret)).subarray(0, 16));
+}
+
+/**
+ * What the relay stores for an invite: a hash of the token id. The token id itself is only presented at
+ * redemption, so a copy of the relay's database is not enough to redeem anything.
+ */
+export async function inviteTokenHash(tokenId: string): Promise<string> {
+  return b64u((await sha256("mesh-invite-hash-v1\n" + tokenId)).subarray(0, 16));
 }
 
 export function formatInvite(i: Invite): string {

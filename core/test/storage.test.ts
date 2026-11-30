@@ -52,7 +52,8 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
     });
 
     test("invites are spent exactly as many times as allowed, even when raced", async () => {
-      await s.putInvite("tok1", "aaa", 3, Date.now() + 60_000);
+      expect(await s.putInvite("tok1", "aaa", 3, Date.now() + 60_000)).toBe(true);
+      expect(await s.putInvite("tok1", "mallory", 99, Date.now() + 60_000)).toBe(false); // someone else's token cannot be overwritten
       const racers = Array.from({ length: 20 }, (_, i) => s.redeemInvite("tok1", "aaa", "racer" + i, Date.now()));
       expect((await Promise.all(racers)).filter(Boolean)).toHaveLength(3);
       expect(await s.redeemInvite("tok1", "bbb", "x", Date.now())).toBe(false); // wrong inviter
@@ -60,7 +61,9 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       expect(await s.redeemInvite("tok2", "aaa", "late", Date.now())).toBe(false); // expired
       await s.putInvite("tok3", "aaa", 1, Date.now() + 60_000);
       await s.setAllow("aaa", "enemy", "blocked");
+      await s.setAllow("aaa", "pest", "refused");
       expect(await s.redeemInvite("tok3", "aaa", "enemy", Date.now())).toBe(false); // blocked
+      expect(await s.redeemInvite("tok3", "aaa", "pest", Date.now())).toBe(false); // refused
       expect(await s.redeemInvite("tok3", "aaa", "friend", Date.now())).toBe(true);
       expect(await s.getAllow("aaa", "friend")).toBe("accepted");
       expect(await s.getAllow("friend", "aaa")).toBe("accepted");
@@ -109,6 +112,20 @@ function conformance(name: string, open: () => Promise<Storage>, close: (s: Stor
       for (const h of await s.groupMembers(g.id)) await s.removeMember(g.id, h);
       expect(await s.getGroup(g.id)).toBeNull();
       expect(await s.roster(g.id)).toEqual([]);
+    });
+
+    test("the admission log cannot be grown without bound by cycling a member", async () => {
+      const g = { id: "g_" + "2".repeat(32), name: "cycle", nonce: "n", created_by: "aaa", creator_sign_pub: "S-aaa", created_at: 5 };
+      await s.createGroup(g);
+      await s.addMember(g.id, "aaa", null, 2);
+      const entry = { handle: "bbb", sign_pub: "S-bbb", added_by: "aaa", ts: 7, sig: "sig" };
+      let admitted = 0;
+      for (let i = 0; i < 20; i++) {
+        if (await s.addMember(g.id, "bbb", entry, 2)) admitted++;
+        await s.removeMember(g.id, "bbb");
+      }
+      expect(admitted).toBe(4); // 2 x maxSize
+      expect(await s.roster(g.id)).toHaveLength(4);
     });
 
     test("sweep drops expired envelopes and invites only", async () => {

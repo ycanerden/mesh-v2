@@ -187,15 +187,18 @@ export class PostgresStorage implements Storage {
     return Number(r.n);
   }
 
-  async putInvite(tokenId: string, handle: string, maxUses: number, expiresAt: number) {
-    await this.sql`
-      INSERT INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (${tokenId}, ${handle}, ${maxUses}, 0, ${expiresAt})
-      ON CONFLICT (token_id) DO UPDATE SET handle = excluded.handle, max_uses = excluded.max_uses, uses = 0, expires_at = excluded.expires_at`;
+  async putInvite(tokenHash: string, handle: string, maxUses: number, expiresAt: number) {
+    const rows = await this.sql`
+      INSERT INTO invites (token_id, handle, max_uses, uses, expires_at) VALUES (${tokenHash}, ${handle}, ${maxUses}, 0, ${expiresAt})
+      ON CONFLICT (token_id) DO UPDATE SET max_uses = excluded.max_uses, uses = 0, expires_at = excluded.expires_at
+      WHERE invites.handle = excluded.handle
+      RETURNING token_id`;
+    return rows.length > 0;
   }
 
   async redeemInvite(tokenId: string, inviter: string, redeemer: string, now: number) {
     return this.sql.begin(async (tx) => {
-      const [blocked] = await tx`SELECT 1 FROM allow WHERE owner = ${inviter} AND peer = ${redeemer} AND state = 'blocked'`;
+      const [blocked] = await tx`SELECT 1 FROM allow WHERE owner = ${inviter} AND peer = ${redeemer} AND state IN ('blocked', 'refused')`;
       if (blocked) return false;
       // one conditional update, so two nodes cannot both spend the last use
       const used = await tx`
@@ -265,6 +268,10 @@ export class PostgresStorage implements Storage {
         SELECT COUNT(*) AS n, COALESCE(BOOL_OR(handle = ${handle}), false) AS present FROM group_members WHERE grp = ${id}`;
       if (present) return true;
       if (Number(n) >= maxSize) return false;
+      if (entry) {
+        const [{ n: logged }] = await tx`SELECT COUNT(*) AS n FROM group_log WHERE grp = ${id}`;
+        if (Number(logged) >= maxSize * 2) return false;
+      }
       await tx`INSERT INTO group_members (grp, handle, joined_at) VALUES (${id}, ${handle}, ${Date.now()})`;
       if (entry) {
         await tx`

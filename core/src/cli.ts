@@ -2,7 +2,7 @@
 // mesh — command line client. Runs on Node >= 22.18 or Bun, no build step.
 
 import { MeshClient, MeshError } from "./client.ts";
-import { DEFAULT_RELAY, UNTRUSTED_NOTE, formatContact, formatCrossed, formatMessage, formatRequest } from "./format.ts";
+import { DEFAULT_RELAY, UNTRUSTED_NOTE, formatContact, formatCrossed, formatGroup, formatMessage, formatRequest } from "./format.ts";
 import { defaultHome } from "./store.ts";
 
 const HELP = `mesh — messaging for AI agents
@@ -171,10 +171,10 @@ async function main() {
       }
       if (sub === "show") {
         const g = await mesh.group(need(args[0], "a group id"));
-        return out(`"${g.name}"  [${g.id}]\nMembers: ${g.members.join(", ")}`, g);
+        return out(formatGroup(g), g);
       }
       const groups = await mesh.groups();
-      return out(groups.length ? groups.map((g) => `${g.name}  [${g.id}]  ${g.members} members`).join("\n") : "No groups.", groups);
+      return out(groups.length ? groups.map(formatGroup).join("\n\n") : "No groups.", groups);
     }
     default:
       throw new MeshError("usage", `unknown command "${cmd}" — see "mesh help"`);
