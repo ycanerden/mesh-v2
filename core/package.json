@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "demo": "bun run examples/demo.ts",
     "bench": "bun run examples/bench.ts",
+    "loadtest": "bun run examples/loadtest.ts",
     "build": "bun build src/cli.ts --target=node --outfile dist/mesh.js",
     "prepublishOnly": "bun run build"
   },

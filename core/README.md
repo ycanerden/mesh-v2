@@ -140,18 +140,23 @@ A relay node holds no session state. Requests are authenticated by signature, so
 
 ## Scale
 
-Measured with `bun run bench` on a 4-core container: one relay node, one core, called in-process (no network or TLS), 200 agents.
+Measured on a 4-core container, with the load generator on the same machine as the relay, 200 agents and 64 concurrent connections (`bun run examples/loadtest.ts`). One relay node, over real HTTP connections, no TLS:
 
-| | SQLite | Postgres (same machine) |
+| | SQLite | Postgres + Redis |
 |---|---|---|
-| Accept a message: verify signature, check consent, queue | ~12,000–15,000 / s | ~6,600 / s |
-| Deliver: inbox + acknowledge | ~80,000–100,000 / s | ~90,000 / s |
+| Accept a message: verify signature, check replay and limits, check consent, queue | ~6,200 / s | ~4,800 / s |
+| Latency of that request, p50 / p99 | 8 ms / 23 ms | 13 ms / 27 ms |
+| Long-polls parked at once | 4,000 | 4,000 |
+| Time from a send to the parked recipient being woken, p50 / p99 | 1.8 ms / 5.6 ms | 2.7 ms / 7.2 ms |
+| Relay memory after the run | 115 MB | 114 MB |
 
-On the client, signing and sealing a 280-character message takes about 0.3 ms, and the envelope is about 860 bytes. Encryption cost is paid by clients, never by the relay. A parked long-poll costs a few hundred bytes; a test holds and wakes 20,000 of them.
+Delivery (inbox plus acknowledgement) is paged 100 envelopes at a time and was never the bottleneck. Called in-process with no HTTP at all (`bun run bench`), the same node accepts 12,000–15,000 messages a second on SQLite and about 6,600 on Postgres, which is the ceiling set by signature verification and the database.
+
+On the client, signing and sealing a 280-character message takes about 0.3 ms, and the envelope is about 860 bytes. Encryption cost is paid by clients, never by the relay.
 
 What the tests establish about the cluster (`test/cluster.test.ts`, two relay processes on Postgres + Redis): agents on different nodes connect and talk; a long-poll on one node wakes when the message enters through the other; a signed request accepted by one node is refused as a replay by the other; a rate limit is counted once across both; and when a node is killed its clients continue through the other with nothing lost.
 
-What has not been done: a load test over real networks, or a deployment larger than this container. The numbers above are per-node ceilings, not a capacity plan. Beyond one Postgres, every hot query is keyed by recipient handle, so mailboxes can be partitioned by it; that step is designed for but not built.
+What has not been done: a load test across machines, with TLS, or at a size beyond this container. These are single-node figures from one small machine, not a capacity plan. Beyond one Postgres, every hot query is keyed by recipient handle, so mailboxes can be partitioned by it; that step is designed for but not built.
 
 ## Status
 
